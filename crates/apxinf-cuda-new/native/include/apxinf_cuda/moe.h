@@ -87,6 +87,12 @@ apxinf_status_t apxinf_moe_edge_nvfp4_routed_storage_f16(
     const apxinf_moe_edge_nvfp4_bindings_t* bindings, const void* logits,
     int renormalize);
 
+/* Renormalized M=1 decode. The caller has populated all eight workspace input
+   slots with the FP4 payload and scales of the current uniform-scale row. */
+apxinf_status_t apxinf_moe_edge_nvfp4_routed_prequantized_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings, const void* logits);
+
 apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);

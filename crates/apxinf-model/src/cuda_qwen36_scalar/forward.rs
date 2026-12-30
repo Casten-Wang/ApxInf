@@ -292,7 +292,7 @@ pub struct BaseMoeScratch {
     inter_scales: Option<Tensor>,
     /// CuTeDSL scratch required by the SM110 TensorRT-Edge-LLM provider.
     edge_workspace: Option<CudaBuffer>,
-    /// Slot zero of the compact Edge input; views into the existing workspace.
+    /// Edge input workspace views: eight slots for decode, slot zero per token for prefill.
     compact_routed_input: Option<(Tensor, Tensor)>,
     routed_input_prepared: bool,
     tokens: usize,
@@ -362,15 +362,16 @@ impl BaseMoeScratch {
         // compact-gather conditions before skipping quantization.
         let compact_routed_input = edge_workspace.as_ref()
             .filter(|_| ctx.caps().sm == 110 && storage == DType::F16
-                && tokens > 1024 && hidden == 2048 && intermediate == 512
+                && (tokens == 1 || tokens > 1024) && hidden == 2048 && intermediate == 512
                 && experts == 256 && top_k == 8)
             .map(|workspace| {
                 let (fp4, sf) = ops::edge_nvfp4_moe_input_offsets(config, tokens, hidden, intermediate)?;
-                let fp4 = workspace.view(fp4, tokens * (hidden / 2)).map_err(Error::Cuda)?
-                    .as_tensor(Shape::new(vec![tokens, hidden / 2]), DType::E2M1Pair)
+                let input_rows = if tokens == 1 { top_k } else { tokens };
+                let fp4 = workspace.view(fp4, input_rows * (hidden / 2)).map_err(Error::Cuda)?
+                    .as_tensor(Shape::new(vec![input_rows, hidden / 2]), DType::E2M1Pair)
                     .map_err(Error::Cuda)?;
-                let sf = workspace.view(sf, tokens * (hidden / 16)).map_err(Error::Cuda)?
-                    .as_tensor(Shape::new(vec![tokens, hidden / 16]), DType::F8E4M3)
+                let sf = workspace.view(sf, input_rows * (hidden / 16)).map_err(Error::Cuda)?
+                    .as_tensor(Shape::new(vec![input_rows, hidden / 16]), DType::F8E4M3)
                     .map_err(Error::Cuda)?;
                 Ok::<_, Error>((fp4, sf))
             })
@@ -464,6 +465,54 @@ impl BaseMoeScratch {
             self.run(ctx, weights, input)?;
             ops::add_into(ctx, &self.output, residual)
         }
+    }
+
+    /// Produce both expert operands before the fork. The graph branches
+    /// inherit the producer dependency and consume disjoint packed buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_decode_mixer_moe_tail(
+        &mut self,
+        ctx: &CudaContext,
+        weights: &DeviceNvfp4Moe,
+        addend: &Tensor,
+        residual: &Tensor,
+        norm_weight: &Tensor,
+        normalized: &Tensor,
+        epsilon: f32,
+    ) -> Result<bool> {
+        let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts else {
+            return Ok(false);
+        };
+        if !self.uses_fused_edge_route(ctx, edge)
+            || weights.activation != Qwen35MoeActivation::Nvfp4
+            || !ops::mlp::nvfp4_moe_prefill_f16_available(ctx)
+            || std::env::var_os("APXINF_QWEN35_MOE_WS_POISON").is_some()
+        {
+            return Ok(false);
+        }
+        let (Some((fp4, sf)), Some(routed_scale)) = (
+            self.compact_routed_input.as_ref(),
+            edge.uniform_input_scale_value.filter(|scale| scale.is_finite() && *scale > 0.0),
+        ) else {
+            return Ok(false);
+        };
+        let packed = self.act_packed.as_ref()
+            .ok_or_else(|| invalid("shared NVFP4 activation scratch is unavailable"))?;
+        let packed = view(packed, vec![1, self.hidden / 2], DType::E2M1Pair)?;
+        let scales = self.act_scales.as_ref()
+            .ok_or_else(|| invalid("shared NVFP4 activation scales are unavailable"))?;
+        let mut hidden = view(residual, vec![1, self.hidden], DType::F16)?;
+        ops::mlp::add_rms_norm_nvfp4_f16(
+            ctx,
+            ops::mlp::AddRmsNormNvfp4F16Args {
+                addend, residual, norm_weight, normalized, packed: &packed, scales,
+                routed: Some((fp4, sf, routed_scale)), epsilon,
+                input_scale: weights.shared_gate.input_scale,
+            },
+        )?;
+        self.routed_input_prepared = true;
+        self.run_impl(ctx, weights, normalized, Some(&mut hidden), None, true, None)?;
+        Ok(true)
     }
 
     /// Update the mixer residual and return whether the shared gate GEMM's
@@ -575,7 +624,8 @@ impl BaseMoeScratch {
                 if self.uses_fused_edge_route(ctx, edge));
         if fuse_gate {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
-                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), true)? {
+                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), true,
+                    shared_input_prepared, routed_input_prepared)? {
                     return Ok(false);
                 }
             }
@@ -587,7 +637,8 @@ impl BaseMoeScratch {
         // Other M1/M4 captures retain the original post-router fork.
         if !fuse_gate && matches!(self.tokens, 1 | 4) {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
-                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), false)? {
+                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), false,
+                    shared_input_prepared, routed_input_prepared)? {
                     return Ok(false);
                 }
             }
@@ -1157,6 +1208,8 @@ impl BaseMoeScratch {
         input: &Tensor,
         residual: Option<&mut Tensor>,
         fuse_gate: bool,
+        shared_input_prepared: bool,
+        routed_input_prepared: bool,
     ) -> Result<bool> {
         let storage = self.output.dtype();
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
@@ -1214,8 +1267,13 @@ impl BaseMoeScratch {
                 // The shared-expert peer below is independent. Its qualified
                 // M4 provider can reserve resident SMs without changing math.
                 let execute = |args| {
-                    if fused_route {ops::fused_routed_moe_concurrent_routed(ctx,args,&state.router_logits)}
-                    else {ops::fused_routed_moe_concurrent(ctx,args)}
+                    if fused_route && routed_input_prepared {
+                        ops::fused_routed_moe_concurrent_routed_prequantized(ctx, args, &state.router_logits)
+                    } else if fused_route {
+                        ops::fused_routed_moe_concurrent_routed(ctx, args, &state.router_logits)
+                    } else {
+                        ops::fused_routed_moe_concurrent(ctx, args)
+                    }
                 };
                 execute(
                     EdgeNvfp4MoeArgs {
@@ -1241,7 +1299,7 @@ impl BaseMoeScratch {
                 Ok(())
             },
             |state| {
-                state.run_shared_nvfp4(ctx, weights, input, false)?;
+                state.run_shared_nvfp4(ctx, weights, input, shared_input_prepared)?;
                 if fuse_gate {
                     return Ok(());
                 }

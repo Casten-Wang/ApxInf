@@ -174,7 +174,31 @@ pub fn routed_moe_reduce_shared_residual(ctx: &CudaContext, args: RoutedMoeAddSh
 }
 
 /// Single-row router, deterministic expert layout, and routed projection producer.
-pub fn fused_routed_moe_concurrent_routed(ctx:&CudaContext,args:EdgeNvfp4MoeArgs<'_>,logits:&apxinf_core::Tensor)->Result<()> {
+pub fn fused_routed_moe_concurrent_routed(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+    logits: &Tensor,
+) -> Result<()> {
+    fused_routed_moe_concurrent_routed_impl(ctx, args, logits, false)
+}
+
+/// Reuse the current uniform-scale FP16 row already packed into all eight
+/// routed input slots of `args.workspace`. Non-renormalized routing falls back
+/// to the original fused setup, including quantization.
+pub fn fused_routed_moe_concurrent_routed_prequantized(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+    logits: &Tensor,
+) -> Result<()> {
+    fused_routed_moe_concurrent_routed_impl(ctx, args, logits, true)
+}
+
+fn fused_routed_moe_concurrent_routed_impl(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+    logits: &Tensor,
+    prequantized_input: bool,
+) -> Result<()> {
  use apxinf_core::DType;
  use crate::ops::gemm::contracts::{invalid,tensor_storage};
  if ctx.caps().sm!=110 || args.input.dtype()!=DType::F16 || args.input.shape().dims()!=[1,2048] || args.config.experts!=256 || args.config.top_k!=8 || args.intermediate!=512 {return Err(invalid("unsupported fused router geometry"));}
@@ -183,7 +207,7 @@ pub fn fused_routed_moe_concurrent_routed(ctx:&CudaContext,args:EdgeNvfp4MoeArgs
  let renormalize=args.config.renormalize;
  let mut normalized=normalize_edge_nvfp4(ctx,args)?;
  normalized.storage.push(router.clone());
- launch::edge_nvfp4_routed(ctx,normalized,router,renormalize)
+ launch::edge_nvfp4_routed(ctx, normalized, router, renormalize, prequantized_input)
 }
 
 /// Update the FP16 residual and normalize its rounded value for the next mixer.

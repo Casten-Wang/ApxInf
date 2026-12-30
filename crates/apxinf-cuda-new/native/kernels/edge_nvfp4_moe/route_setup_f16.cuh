@@ -35,6 +35,29 @@ __device__ void route_top8_single_warp(const __half* __restrict__ logits,int* __
 }
 
 
+// The producer already wrote all eight identical FP4/SF slots. Keep the
+// legacy FP32 softmax rounding order; algebraic cancellation changes weights.
+__global__ void fused_route_setup_prequantized_kernel(
+    const __half* logits, int* expert_ids, float* expert_weights,
+    int* permuted_idx, int* tile_group, int* tile_limit, int* num_tiles) {
+  __shared__ int selected[8];
+  const int lane = threadIdx.x;
+  route_top8_single_warp(logits, selected, expert_weights, 1, true);
+  __syncwarp();
+  if (lane < 8) {
+    const int id = selected[lane];
+    expert_ids[lane] = id;
+    int rank = 0;
+    #pragma unroll
+    for (int slot = 0; slot < 8; ++slot) rank += selected[slot] < id;
+    tile_group[rank] = id;
+    tile_limit[rank] = rank * 128 + 1;
+    permuted_idx[rank * 128] = lane;
+    if (lane == 0) num_tiles[0] = 8;
+  }
+}
+
+
 __global__ void fused_route_setup_kernel(const __half* logits,int* expert_ids,float* expert_weights,int tokens,int experts,int top_k,bool renormalize,const Storage* input,const float* expert_scales,int* permuted_idx,int* tile_group,int* tile_limit,int* num_tiles,uint32_t* output_fp4,uint8_t* output_sf){
  const int expert=threadIdx.x;
  // A single CTA covers all 256 experts plus the top-k warp. Only

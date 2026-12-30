@@ -207,8 +207,27 @@ pub(crate) fn reduce_shared_residual(ctx: &CudaContext, normalized: NormalizedAd
     }
 }
 
-pub(crate) fn edge_nvfp4_routed(ctx:&CudaContext,normalized:NormalizedEdgeNvfp4,router:crate::CudaBuffer,renormalize:bool)->Result<()> {
- crate::workspace::validate_capture_target(ctx.device_id(),normalized.bindings.stream as usize)?;
- for buffer in &normalized.storage {crate::workspace::retain_buffer(buffer);}
- unsafe {status::check(abi::apxinf_moe_edge_nvfp4_routed_storage_f16(ctx.runtime(),&normalized.spec,&normalized.bindings,router.ptr(),i32::from(renormalize)))}
+pub(crate) fn edge_nvfp4_routed(
+    ctx: &CudaContext,
+    normalized: NormalizedEdgeNvfp4,
+    router: crate::CudaBuffer,
+    renormalize: bool,
+    prequantized_input: bool,
+) -> Result<()> {
+    crate::workspace::validate_capture_target(ctx.device_id(), normalized.bindings.stream as usize)?;
+    for buffer in &normalized.storage {
+        crate::workspace::retain_buffer(buffer);
+    }
+    unsafe {
+        status::check(if prequantized_input && renormalize {
+            abi::apxinf_moe_edge_nvfp4_routed_prequantized_storage_f16(
+                ctx.runtime(), &normalized.spec, &normalized.bindings, router.ptr(),
+            )
+        } else {
+            abi::apxinf_moe_edge_nvfp4_routed_storage_f16(
+                ctx.runtime(), &normalized.spec, &normalized.bindings, router.ptr(),
+                i32::from(renormalize),
+            )
+        })
+    }
 }

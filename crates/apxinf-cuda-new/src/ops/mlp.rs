@@ -637,6 +637,7 @@ pub struct AddRmsNormNvfp4F16Args<'a> {
     pub packed: &'a Tensor,
     pub scales: &'a Tensor,
     /// Optional row-major FP4 bytes, block scales, and uniform routed input scale.
+    /// M=1 decode writes eight slot rows; prefill writes one row per token.
     pub routed: Option<(&'a Tensor, &'a Tensor, f32)>,
     pub epsilon: f32,
     pub input_scale: f32,
@@ -679,7 +680,10 @@ fn validate_prefill_buffers(
 /// Update the residual and materialize both its FP16 norm and NVFP4 operand.
 pub fn add_rms_norm_nvfp4_f16(ctx: &CudaContext, args: AddRmsNormNvfp4F16Args<'_>) -> Result<()> {
     let dims = args.addend.shape().dims();
-    let rows = validate_nvfp4_prefill(ctx, dims, 2048, args.input_scale)?;
+    let decode = dims == [1, 2048] && ctx.caps().sm == 110
+        && nvfp4_moe_prefill_f16_available(ctx)
+        && args.input_scale.is_finite() && args.input_scale > 0.0;
+    let rows = if decode { 1 } else { validate_nvfp4_prefill(ctx, dims, 2048, args.input_scale)? };
     let addend = tensor_storage(ctx, args.addend, DType::F16, dims)?;
     let residual = tensor_storage(ctx, args.residual, DType::F16, dims)?;
     let norm_weight = tensor_storage(ctx, args.norm_weight, DType::F16, &[2048])?;
@@ -687,14 +691,16 @@ pub fn add_rms_norm_nvfp4_f16(ctx: &CudaContext, args: AddRmsNormNvfp4F16Args<'_
     let packed = tensor_storage(ctx, args.packed, DType::E2M1Pair, &[rows, 1024])?;
     let scales = tensor_storage(ctx, args.scales, DType::F8E4M3, args.scales.shape().dims())?;
     if scales.len() < crate::ops::block_scale_buffer_bytes(rows, 2048, 16)?
+        || (decode && (scales.ptr() as usize) % 16 != 0)
         || [&addend, &residual, &norm_weight, &normalized, &packed]
             .iter().any(|b| (b.ptr() as usize) % 16 != 0)
     {
         return Err(invalid("FP16 MoE prefill storage/alignment mismatch"));
     }
+    let routed_rows = if decode { 8 } else { rows };
     let routed = args.routed.map(|(fp4, sf, scale)| {
-        let fp4 = tensor_storage(ctx, fp4, DType::E2M1Pair, &[rows, 1024])?;
-        let sf = tensor_storage(ctx, sf, DType::F8E4M3, &[rows, 128])?;
+        let fp4 = tensor_storage(ctx, fp4, DType::E2M1Pair, &[routed_rows, 1024])?;
+        let sf = tensor_storage(ctx, sf, DType::F8E4M3, &[routed_rows, 128])?;
         if ctx.caps().sm != 110 || !scale.is_finite() || scale <= 0.0
             || ((fp4.ptr() as usize | sf.ptr() as usize) & 15) != 0
         {

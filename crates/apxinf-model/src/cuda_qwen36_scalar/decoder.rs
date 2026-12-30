@@ -1280,7 +1280,6 @@ impl Qwen35Decoder {
                 let graph = apxinf_cuda_new::capture(ctx, || {
                     if let DeviceMixerWeights::FullAttention(a) = &weights.layers[start].mixer {
                         bindings.capture_output(ctx, &a.o_proj, &scratch.mixer_output)?;
-                        ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden)?;
                     }
                     // Each original session still sees its own binding order.
                     for index in start..end {
@@ -1297,7 +1296,19 @@ impl Qwen35Decoder {
                                 run_decode_gdn_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                             }
                             DeviceMixerWeights::FullAttention(_) => {
-                                run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                                if !scratch.moe.try_decode_mixer_moe_tail(
+                                    ctx,
+                                    &resident.moe,
+                                    &scratch.mixer_output,
+                                    &scratch.hidden,
+                                    &resident.post_attention_layernorm,
+                                    &scratch.normalized,
+                                    self.rms_norm_eps,
+                                )? {
+                                    ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden)?;
+                                    run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)?;
+                                }
+                                Ok(())
                             }
                         })?;
                     }
@@ -2449,6 +2460,17 @@ fn run_decode_gdn_moe_tail(
     scratch: &mut DecoderScratch,
     rms_norm_eps: f32,
 ) -> Result<()> {
+    if scratch.moe.try_decode_mixer_moe_tail(
+        ctx,
+        &resident.moe,
+        scratch.gdn.output(),
+        &scratch.hidden,
+        &resident.post_attention_layernorm,
+        &scratch.normalized,
+        rms_norm_eps,
+    )? {
+        return Ok(());
+    }
     if verify_fuses_residual_norm(scratch) {
         run_verify_moe_tail(ctx, resident, scratch, rms_norm_eps)
     } else {

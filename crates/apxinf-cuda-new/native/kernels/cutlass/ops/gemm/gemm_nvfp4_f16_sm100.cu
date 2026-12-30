@@ -15,6 +15,7 @@ constexpr int kIntermediate = 512;
 constexpr int kScaleVec = 16;
 constexpr int kScaleAtomRows = 128;
 constexpr int kNormThreads = 128;
+constexpr int kDecodeRoutedSlots = 8;
 constexpr int kSwiGluThreads = 256;
 constexpr int kWarp = 32;
 constexpr unsigned kFullWarp = 0xffffffffu;
@@ -62,6 +63,7 @@ __device__ __forceinline__ float routed_reciprocal_approx(float value) {
   return result;
 }
 
+template <int Copies>
 __device__ __forceinline__ void pack_routed_input_half_block(
     const float (&values)[8], float maximum, int vector, int row,
     float global_scale, float inverse_global, uint32_t* packed, uint8_t* scales) {
@@ -86,15 +88,18 @@ __device__ __forceinline__ void pack_routed_input_half_block(
                            ((__float_as_uint(y) >> 24) & 128);
     result |= ((static_cast<uint32_t>(native) & 0x77) | signs) << (8 * i);
   }
-  packed[static_cast<int64_t>(row) * (kHidden / 8) + vector] = result;
-  if ((vector & 1) == 0) {
-    scales[static_cast<int64_t>(row) * (kHidden / kScaleVec) + vector / 2] = sf.__x;
+#pragma unroll
+  for (int copy = 0; copy < Copies; ++copy) {
+    packed[static_cast<int64_t>(row + copy) * (kHidden / 8) + vector] = result;
+    if ((vector & 1) == 0) {
+      scales[static_cast<int64_t>(row + copy) * (kHidden / kScaleVec) + vector / 2] = sf.__x;
+    }
   }
 }
 
 // Two adjacent lanes own one scale block. Each packs eight values and
 // the even lane writes the UE4M3 scale for each requested layout.
-template <bool WriteRouted>
+template <bool WriteRouted, int RoutedCopies>
 __device__ __forceinline__ void pack_gate_input_half_block(
     const uint32_t (&words)[4], int vector, int row, float input_scale,
     uint32_t* packed, uint8_t* scales, CanonicalSfConfig::LayoutSF layout,
@@ -119,8 +124,8 @@ __device__ __forceinline__ void pack_gate_input_half_block(
     }
     local = __hmax2(local, __shfl_xor_sync(kFullWarp, local, 1));
     const float maximum = Precision::load(__hmax(local.x, local.y));
-    pack_routed_input_half_block(values, maximum, vector, row, routed_input_scale,
-                                 routed_inverse_global, routed_packed, routed_scales);
+    pack_routed_input_half_block<RoutedCopies>(values, maximum, vector, row, routed_input_scale,
+                                               routed_inverse_global, routed_packed, routed_scales);
     amax = fmaxf(0.0f, maximum);  // Keep the original zero seed for GemmAtom.
   } else {
 #pragma unroll
@@ -147,7 +152,7 @@ __device__ __forceinline__ void pack_gate_input_half_block(
   }
 }
 
-template <bool WriteRouted>
+template <bool WriteRouted, bool Decode = false>
 __global__ void add_rms_norm_nvfp4_f16_kernel(
     const uint4* __restrict__ addend, uint4* __restrict__ residual,
     const uint4* __restrict__ norm_weight, uint4* __restrict__ normalized,
@@ -155,9 +160,18 @@ __global__ void add_rms_norm_nvfp4_f16_kernel(
     int rows, float epsilon, float input_scale, CanonicalSfConfig::LayoutSF layout,
     uint32_t* __restrict__ routed_packed, uint8_t* __restrict__ routed_scales,
     float routed_input_scale) {
-  const int row = blockIdx.x;
+  const int row = Decode ? 0 : blockIdx.x;
   const int tid = threadIdx.x;
-  if (row >= rows) {
+  if constexpr (Decode) {
+    // Clear the dense 128-row scale atom with coalesced vector stores. The
+    // existing RMSNorm barriers separate the clear from the row-zero writes.
+    constexpr int kScaleVectors = kScaleAtomRows * (kHidden / kScaleVec) / sizeof(uint4);
+    auto* vectors = reinterpret_cast<uint4*>(scales);
+#pragma unroll
+    for (int offset = 0; offset < kScaleVectors; offset += kNormThreads) {
+      vectors[offset + tid] = make_uint4(0, 0, 0, 0);
+    }
+  } else if (row >= rows) {
     // K is atom-aligned; only the final M atom may contain padding.
     store_block_scale(scales, layout, false, row, tid, kScaleVec,
                       kHidden / kScaleVec, 0);
@@ -213,12 +227,13 @@ __global__ void add_rms_norm_nvfp4_f16_kernel(
   normalized[base + hi] = make_uint4(high[0], high[1], high[2], high[3]);
 
   const float routed_inverse_global = WriteRouted ? 1.0f / fmaxf(routed_input_scale, 1.0e-20f) : 0.0f;
-  pack_gate_input_half_block<WriteRouted>(low, tid, row, input_scale, packed, scales,
-                                         layout, routed_packed, routed_scales,
-                                         routed_input_scale, routed_inverse_global);
-  pack_gate_input_half_block<WriteRouted>(high, hi, row, input_scale, packed, scales,
-                                         layout, routed_packed, routed_scales,
-                                         routed_input_scale, routed_inverse_global);
+  constexpr int kRoutedCopies = Decode ? kDecodeRoutedSlots : 1;
+  pack_gate_input_half_block<WriteRouted, kRoutedCopies>(
+      low, tid, row, input_scale, packed, scales, layout, routed_packed, routed_scales,
+      routed_input_scale, routed_inverse_global);
+  pack_gate_input_half_block<WriteRouted, kRoutedCopies>(
+      high, hi, row, input_scale, packed, scales, layout, routed_packed, routed_scales,
+      routed_input_scale, routed_inverse_global);
 }
 
 __global__ void swiglu_split_nvfp4_prefill_f16_kernel(
@@ -272,10 +287,16 @@ extern "C" apxinf_status_t apxinf_add_rms_norm_nvfp4_f16(
     cudaStream_t stream) {
   using namespace apxinf::cuda_new::cutlass_ops_f16;
   return apxinf::framework::abi_boundary([&] {
-    const int padded_rows = padded_scale_rows(rows, kHidden);
+    const bool decode = rows == 1;
+    const int padded_rows = decode ? 1 : padded_scale_rows(rows, kHidden);
+    if (decode && (reinterpret_cast<uintptr_t>(scales) & 15) != 0) {
+      throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                       "unaligned decode NVFP4 scales");
+    }
     const auto layout = CanonicalSfConfig::tile_atom_to_shape_SFB(
         cute::make_shape(1, rows, kHidden, 1));
-    if (routed_packed != nullptr || routed_scales != nullptr) {
+    const bool write_routed = routed_packed != nullptr || routed_scales != nullptr;
+    if (write_routed) {
       if (routed_packed == nullptr || routed_scales == nullptr ||
           ((reinterpret_cast<uintptr_t>(routed_packed) |
             reinterpret_cast<uintptr_t>(routed_scales)) & 15) != 0 ||
@@ -283,6 +304,23 @@ extern "C" apxinf_status_t apxinf_add_rms_norm_nvfp4_f16(
         throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
                                          "invalid routed FP16 NVFP4 quantization bindings");
       }
+    }
+    if (decode) {
+      if (write_routed) {
+        add_rms_norm_nvfp4_f16_kernel<true, true><<<1, kNormThreads, 0, stream>>>(
+            static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
+            static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
+            static_cast<uint32_t*>(packed), static_cast<uint8_t*>(scales),
+            rows, epsilon, input_scale, layout, static_cast<uint32_t*>(routed_packed),
+            static_cast<uint8_t*>(routed_scales), routed_input_scale);
+      } else {
+        add_rms_norm_nvfp4_f16_kernel<false, true><<<1, kNormThreads, 0, stream>>>(
+            static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
+            static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
+            static_cast<uint32_t*>(packed), static_cast<uint8_t*>(scales),
+            rows, epsilon, input_scale, layout, nullptr, nullptr, 0.0f);
+      }
+    } else if (write_routed) {
       add_rms_norm_nvfp4_f16_kernel<true><<<padded_rows, kNormThreads, 0, stream>>>(
           static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
           static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
