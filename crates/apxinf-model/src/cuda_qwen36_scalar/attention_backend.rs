@@ -571,6 +571,7 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
             request.scalar_projection_order,
         )?;
         let image_positions = self.image_positions.clone();
+        let fused_text_prefill = tokens > 4 && storage == DType::F16 && image_positions.is_none();
         let scratch = self.scratch(ctx, tokens, cache.capacity, request.phase)?;
         // Text decode uses one identical coordinate for all three axes.
         // Pass it as a kernel argument so no position upload is needed.
@@ -588,7 +589,9 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         } else {
             None
         };
-        if decode_position.is_none() {
+        if decode_position.is_none()
+            && (!fused_text_prefill || cache.dtype == Qwen35KvCacheDType::Fp8Dynamic)
+        {
             if let Some(plan) = image_positions.as_ref() {
                 scratch.ensure_image_positions(ctx, request.start_position, plan)?;
             } else {
@@ -730,6 +733,11 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         // Long FP16 rows retain the gate in the projected query/gate buffer.
         // The single-row decode path materializes the gate during KV append.
         let mut projected_gate = None;
+        let direct_key_append = fused_text_prefill && cache.dtype == Qwen35KvCacheDType::Fp16;
+        let cache_dtype = cache.dtype.tensor_dtype();
+        let kv_row_bytes = ops::QWEN35_ATTENTION_KV_WIDTH * cache_dtype.size_in_bytes();
+        let kv_bytes = tokens * kv_row_bytes;
+        let cache_offset_bytes = request.start_position * kv_row_bytes;
         if let Some(position) = decode_position {
             let position = i32::try_from(position)
                 .map_err(|_| invalid("Qwen3.5 decode position exceeds i32"))?;
@@ -750,6 +758,41 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
                 request.start_position,
                 rope_theta,
             )?;
+        } else if fused_text_prefill {
+            let q_fused = view(
+                &scratch.projected_query_gate,
+                vec![tokens, ops::QWEN35_ATTENTION_Q_HEADS, 2 * ops::QWEN35_ATTENTION_HEAD_DIM],
+                storage,
+            )?;
+            let key_shape = vec![tokens, ops::QWEN35_ATTENTION_KV_HEADS, ops::QWEN35_ATTENTION_HEAD_DIM];
+            let key_heads = view(&scratch.projected_key, key_shape.clone(), storage)?;
+            let key_window = if direct_key_append {
+                Some(
+                    CudaBuffer::from_tensor(&cache.key)
+                        .map_err(Error::Cuda)?
+                        .view(cache_offset_bytes, kv_bytes)
+                        .map_err(Error::Cuda)?
+                        .as_tensor(Shape::new(key_shape), DType::F16)
+                        .map_err(Error::Cuda)?,
+                )
+            } else {
+                None
+            };
+            ops::attention::qk_norm_rope_f16(
+                ctx,
+                ops::attention::TextPrefillQkF16 {
+                    projected_query_gate: &q_fused,
+                    projected_key: &key_heads,
+                    query_weight: &request.weights.q_norm,
+                    key_weight: &request.weights.k_norm,
+                    query: &scratch.query,
+                    key_cache_window: key_window.as_ref(),
+                    start_position: request.start_position,
+                    epsilon: ops::QWEN35_ATTENTION_RMS_EPSILON,
+                    theta: rope_theta,
+                },
+            )?;
+            projected_gate = Some(q_fused);
         } else {
             // ---- Decomposed pre/post processing (shared with old scalar path) ----
             // Split fused query+gate → query / gate [tokens, Q_HEADS, HEAD_DIM]
@@ -858,16 +901,18 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
                 )?;
             }
 
-            // ---- Append K/V using the selected runtime cache representation ----
-            let cache_dtype = cache.dtype.tensor_dtype();
-            let kv_elements = tokens * ops::QWEN35_ATTENTION_KV_WIDTH;
-            let kv_bytes = kv_elements * cache_dtype.size_in_bytes();
-            let cache_offset_bytes =
-                request.start_position * ops::QWEN35_ATTENTION_KV_WIDTH * cache_dtype.size_in_bytes();
+        }
+
+        // Decode already appended both tensors. Fused FP16 text prefill only
+        // appends K directly; V still takes the normal copy/conversion path.
+        if decode_position.is_none() {
             for (src, dst_tensor, key) in [
                 (&scratch.projected_key, &cache.key, true),
                 (&scratch.projected_value, &cache.value, false),
             ] {
+                if key && direct_key_append {
+                    continue;
+                }
                 let src_view = CudaBuffer::from_tensor(src)
                     .map_err(Error::Cuda)?
                     .as_tensor(

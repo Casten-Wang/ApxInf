@@ -125,8 +125,41 @@ __device__ __forceinline__ float head_norm_warp_sum(float value) {
     value += __shfl_down_sync(0xffffffffu,value,offset);
   return value;
 }
-template <bool CopyGate = true>
-__global__ void split_query_gate_norm_kernel(const __half* __restrict__ fused,const __half* __restrict__ weight,__half* __restrict__ output,__half* __restrict__ gate,int rows,float epsilon){
+// Reproduce the eight 32-channel partials and their original reduction tree.
+__device__ __forceinline__ float head_norm_256_scale(float (&sums)[8], int lane,
+                                                    float epsilon) {
+#pragma unroll
+  for (int i = 0; i < 8; ++i) sums[i] = head_norm_warp_sum(sums[i]);
+  float total = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const float partial = __shfl_sync(0xffffffffu, sums[i], 0);
+    if (lane == i) total = partial;
+  }
+  total = head_norm_warp_sum(total);
+  return rsqrtf(__shfl_sync(0xffffffffu, total, 0) / 256.f + epsilon);
+}
+
+// Keep the intermediate FP16 normalization and gain rounding used by head RMSNorm.
+__device__ __forceinline__ __half rounded_head_norm(float x, float scale, __half weight) {
+  const float normalized = __half2float(__float2half_rn(x * scale));
+  const float gain = __half2float(__float2half_rn(1.f + __half2float(weight)));
+  return __float2half_rn(normalized * gain);
+}
+
+// Each lane already owns both halves of its rotary pair (lane, lane + 32).
+__device__ __forceinline__ void store_rotary_pair(
+    __half* dst, __half low, __half high, int lane, int position, float theta) {
+  const float freq = __powf(theta, -2.f * float(lane) / 64.f);
+  float s, c;
+  __sincosf(float(position) * freq, &s, &c);
+  const float lo = __half2float(low), hi = __half2float(high);
+  dst[lane] = __float2half_rn(lo * c - hi * s);
+  dst[lane + 32] = __float2half_rn(hi * c + lo * s);
+}
+
+template <bool CopyGate = true, int RotaryHeads = 0>
+__global__ void split_query_gate_norm_kernel(const __half* __restrict__ fused,const __half* __restrict__ weight,__half* __restrict__ output,__half* __restrict__ gate,int rows,float epsilon, int start = 0, float theta = 0.f){
  int lane=threadIdx.x%32,row=blockIdx.x*4+threadIdx.x/32;if(row>=rows)return;
  float values[8],sums[8];
  #pragma unroll
@@ -137,14 +170,45 @@ __global__ void split_query_gate_norm_kernel(const __half* __restrict__ fused,co
    if constexpr (CopyGate)
      gate[(size_t)row * 256 + col] = fused[(size_t)row * 512 + 256 + col];
  }
+ const float scale = head_norm_256_scale(sums, lane, epsilon);
+ __half* dst = output + size_t(row) * 256;
+ if constexpr (RotaryHeads != 0) {
+   store_rotary_pair(dst, rounded_head_norm(values[0], scale, weight[lane]),
+                     rounded_head_norm(values[1], scale, weight[lane + 32]),
+                     lane, start + row / RotaryHeads, theta);
+ }
  #pragma unroll
- for(int i=0;i<8;i++)sums[i]=head_norm_warp_sum(sums[i]);
- float total=0;
- #pragma unroll
- for(int i=0;i<8;i++){float partial=__shfl_sync(0xffffffff,sums[i],0);if(lane==i)total=partial;}
- total=head_norm_warp_sum(total);total=__shfl_sync(0xffffffff,total,0);float scale=rsqrtf(total/256.f+epsilon);
- #pragma unroll
- for(int i=0;i<8;i++){float normalized=__half2float(__float2half_rn(values[i]*scale));float gain=__half2float(__float2half_rn(1.f+__half2float(weight[i*32+lane])));output[(size_t)row*256+i*32+lane]=__float2half_rn(normalized*gain);}
+ for (int i = RotaryHeads != 0 ? 2 : 0; i < 8; ++i) {
+   const int col = i * 32 + lane;
+   dst[col] = rounded_head_norm(values[i], scale, weight[col]);
+ }
+}
+
+// `key` and `output` may be identical for non-FP16 caches. Each lane loads
+// its eight elements before writing to them; no other lane writes them.
+__global__ void key_norm_rope_kernel(
+    const __half* key, const __half* __restrict__ weight, __half* output,
+    int rows, int start, float epsilon, float theta) {
+  const int lane = threadIdx.x % 32;
+  const int row = blockIdx.x * 4 + threadIdx.x / 32;
+  if (row >= rows) return;
+  const size_t base = size_t(row) * 256;
+  float values[8], sums[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    values[i] = __half2float(key[base + i * 32 + lane]);
+    sums[i] = values[i] * values[i];
+  }
+  const float scale = head_norm_256_scale(sums, lane, epsilon);
+  __half* dst = output + base;
+  store_rotary_pair(dst, rounded_head_norm(values[0], scale, weight[lane]),
+                    rounded_head_norm(values[1], scale, weight[lane + 32]),
+                    lane, start + row / 2, theta);
+#pragma unroll
+  for (int i = 2; i < 8; ++i) {
+    const int col = i * 32 + lane;
+    dst[col] = rounded_head_norm(values[i], scale, weight[col]);
+  }
 }
 #endif
 

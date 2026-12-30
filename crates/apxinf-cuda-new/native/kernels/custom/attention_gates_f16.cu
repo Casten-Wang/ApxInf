@@ -15,6 +15,29 @@ extern "C" int apxinf_attention_query_only_f16(
   return static_cast<int>(cudaGetLastError());
 }
 
+extern "C" int apxinf_attention_qk_norm_rope_f16(
+    const void* qg, const void* key, const void* q_weight, const void* k_weight,
+    void* query, void* key_out, int tokens, int start, float epsilon,
+    float theta, cudaStream_t stream) {
+  using namespace apxinf::cuda_new::attention_f16;
+  if (!qg || !key || !q_weight || !k_weight || !query || !key_out ||
+      tokens <= 4 || tokens > INT_MAX / 16 || start < 0 ||
+      start > INT_MAX - (tokens - 1) || !std::isfinite(epsilon) || epsilon <= 0.f ||
+      !std::isfinite(theta) || theta <= 0.f) return cudaErrorInvalidValue;
+
+  const int q_rows = tokens * 16;
+  const int k_rows = tokens * 2;
+  split_query_gate_norm_kernel<false, 16><<<(q_rows - 1) / 4 + 1, 128, 0, stream>>>(
+      static_cast<const __half*>(qg), static_cast<const __half*>(q_weight),
+      static_cast<__half*>(query), nullptr, q_rows, epsilon, start, theta);
+  const cudaError_t status = cudaGetLastError();
+  if (status != cudaSuccess) return static_cast<int>(status);
+  key_norm_rope_kernel<<<(k_rows - 1) / 4 + 1, 128, 0, stream>>>(
+      static_cast<const __half*>(key), static_cast<const __half*>(k_weight),
+      static_cast<__half*>(key_out), k_rows, start, epsilon, theta);
+  return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int apxinf_attention_projected_gate_fp8(
     void* data, const void* fused, void* quantized, int vectors,
     float scale, cudaStream_t stream) {

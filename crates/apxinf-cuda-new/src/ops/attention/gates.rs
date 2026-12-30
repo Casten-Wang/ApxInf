@@ -317,6 +317,79 @@ pub fn projected_query_norm_f16(
     }
 }
 
+/// Bindings for FP16 text prefill with 16 Q heads, 2 KV heads, 256 channels
+/// per head, and 64 rotary channels.
+pub struct TextPrefillQkF16<'a> {
+    pub projected_query_gate: &'a Tensor,
+    pub projected_key: &'a Tensor,
+    pub query_weight: &'a Tensor,
+    pub key_weight: &'a Tensor,
+    pub query: &'a Tensor,
+    /// Already-offset [tokens, 2, 256] FP16 cache window. `None` updates
+    /// projected_key in place for the caller's usual cache append.
+    pub key_cache_window: Option<&'a Tensor>,
+    pub start_position: usize,
+    pub epsilon: f32,
+    pub theta: f32,
+}
+
+/// Normalize and rotate Q/K without materializing the gate or a pre-RoPE Q/K.
+pub fn qk_norm_rope_f16(ctx: &CudaContext, args: TextPrefillQkF16<'_>) -> Result<()> {
+    let tokens = args.query.shape().dims().first().copied().unwrap_or(0);
+    if tokens <= 4
+        || tokens > i32::MAX as usize / 16
+        || !args.epsilon.is_finite()
+        || args.epsilon <= 0.0
+        || !args.theta.is_finite()
+        || args.theta <= 0.0
+        || args.start_position > i32::MAX as usize - (tokens - 1)
+    {
+        return Err(invalid("invalid FP16 text prefill Q/K geometry or parameters"));
+    }
+    let qg = tensor_storage(ctx, args.projected_query_gate, DType::F16, &[tokens, 16, 512])?;
+    let query = tensor_storage(ctx, args.query, DType::F16, &[tokens, 16, 256])?;
+    let key_dims = [tokens, 2, 256];
+    let key = tensor_storage(ctx, args.projected_key, DType::F16, &key_dims)?;
+    let cache_window = args.key_cache_window
+        .map(|window| tensor_storage(ctx, window, DType::F16, &key_dims))
+        .transpose()?;
+    let key_out = cache_window.as_ref().unwrap_or(&key);
+    let qw = tensor_storage(ctx, args.query_weight, DType::F16, &[256])?;
+    let kw = tensor_storage(ctx, args.key_weight, DType::F16, &[256])?;
+
+    // Check the accessed spans, not the backing allocations. Only exact
+    // in-place K is supported.
+    let overlaps = |(a, a_bytes): (usize, usize), (b, b_bytes): (usize, usize)| {
+        if a <= b { b - a < a_bytes } else { a - b < b_bytes }
+    };
+    let k_bytes = tokens * 2 * 256 * 2;
+    let k_span = (key.ptr() as usize, k_bytes);
+    let k_out_span = (key_out.ptr() as usize, k_bytes);
+    let q_span = (query.ptr() as usize, tokens * 16 * 256 * 2);
+    let read_only_spans = [
+        (qg.ptr() as usize, q_span.1 * 2),
+        (qw.ptr() as usize, 256 * 2),
+        (kw.ptr() as usize, 256 * 2),
+    ];
+    if read_only_spans.iter().any(|&span| overlaps(q_span, span) || overlaps(k_out_span, span))
+        || overlaps(q_span, k_span)
+        || overlaps(q_span, k_out_span)
+        || (k_span != k_out_span && overlaps(k_span, k_out_span))
+    {
+        return Err(invalid("overlapping FP16 text prefill Q/K buffers"));
+    }
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    unsafe {
+        crate::ffi::check_cuda(abi::apxinf_attention_qk_norm_rope_f16(
+            qg.ptr(), key.ptr(), qw.ptr(), kw.ptr(), query.ptr(), key_out.ptr(),
+            tokens as i32, args.start_position as i32, args.epsilon, args.theta,
+            ctx.stream().handle(),
+        )).map_err(apxinf_core::Error::Cuda)
+    }
+}
+
 /// Quantize the rounded sigmoid-gated attention output directly into E4M3.
 /// Both the attention output and the interleaved projection are read-only.
 pub fn projected_gate_fp8(

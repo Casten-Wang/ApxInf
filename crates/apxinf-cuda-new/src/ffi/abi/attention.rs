@@ -332,6 +332,19 @@ unsafe extern "C" {
         epsilon: f32,
         stream: CudaStream,
     ) -> i32;
+    pub(crate) fn apxinf_attention_qk_norm_rope_f16(
+        qg: *const c_void,
+        key: *const c_void,
+        q_weight: *const c_void,
+        k_weight: *const c_void,
+        query: *mut c_void,
+        key_out: *mut c_void,
+        tokens: i32,
+        start: i32,
+        epsilon: f32,
+        theta: f32,
+        stream: CudaStream,
+    ) -> i32;
     pub(crate) fn apxinf_attention_projected_gate_fp8(
         data: *mut c_void,
         fused: *const c_void,
