@@ -88,6 +88,20 @@ extern "C" int apxinf_gdn_prefill_fp8_only(
     const void* input, const void* gate, const void* weight, void* quantized,
     int rows, float epsilon, float scale, cudaStream_t stream) {
   using namespace apxinf::cuda_new::gdn_ops_f16;
+  // Keep the one-row-per-warp launch for small inputs, where tiling would
+  // leave too few CTAs to fill the device.
+  if (rows >= 1024 &&
+      ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(gate) |
+        reinterpret_cast<uintptr_t>(weight)) & 7u) == 0 &&
+      (reinterpret_cast<uintptr_t>(quantized) & 3u) == 0) {
+    constexpr int block_rows = 4 * GDN_PREFILL_ROWS_PER_WARP;
+    gated_norm_quantize_fp16_tiled_kernel<GDN_PREFILL_ROWS_PER_WARP>
+        <<<(rows - 1) / block_rows + 1, 128, 0, stream>>>(
+            static_cast<const uint2*>(input), static_cast<const uint2*>(gate),
+            static_cast<const uint2*>(weight), static_cast<uint32_t*>(quantized),
+            rows, epsilon, 1.0f / scale);
+    return static_cast<int>(cudaGetLastError());
+  }
   gated_norm_quantize_kernel<__half, false><<<(rows - 1) / 4 + 1, 128, 0, stream>>>(
       static_cast<const __half*>(input), static_cast<const __half*>(gate),
       static_cast<const __half*>(weight), nullptr,

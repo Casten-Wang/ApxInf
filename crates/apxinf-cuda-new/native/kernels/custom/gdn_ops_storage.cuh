@@ -632,6 +632,85 @@ __global__ void gated_norm_quantize_kernel(
         Precision::load(rounded) * inverse_scale, __NV_SATFINITE, __NV_E4M3);
   }
 }
+#if APXINF_STORAGE_FP16
+#ifndef GDN_PREFILL_ROWS_PER_WARP
+#define GDN_PREFILL_ROWS_PER_WARP 16
+#endif
+#ifndef GDN_PREFILL_T_TILE
+#define GDN_PREFILL_T_TILE 32
+#endif
+
+template <int Slot>
+__device__ __forceinline__ float gdn_half4_get(uint2 packed) {
+  const unsigned word = Slot < 2 ? packed.x : packed.y;
+  return __half2float(__ushort_as_half(static_cast<unsigned short>(word >> (16 * (Slot & 1)))));
+}
+
+template <int Bit>
+__device__ __forceinline__ void gdn_norm_transpose(float (&x)[4], int lane) {
+  const bool high = (lane & (8 * Bit)) != 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if ((i & Bit) == 0) {
+      const float peer = __shfl_xor_sync(0xffffffffu, high ? x[i] : x[i + Bit], 8 * Bit);
+      if (high) x[i] = peer;
+      else x[i + Bit] = peer;
+    }
+  }
+}
+
+template <int Slot>
+__device__ __forceinline__ uint32_t gdn_gated_half_fp8(
+    uint2 input, uint2 gate, uint2 weight, float scale, float inverse_scale) {
+  const float norm_rounded = Precision::load(Precision::round(gdn_half4_get<Slot>(input) * scale));
+  const float normalized = norm_rounded * gdn_half4_get<Slot>(weight);
+  const float z = gdn_half4_get<Slot>(gate);
+  const Storage rounded = Precision::round(normalized * z / (1.0f + __expf(-z)));
+  return __nv_cvt_float_to_fp8(Precision::load(rounded) * inverse_scale,
+                               __NV_SATFINITE, __NV_E4M3);
+}
+
+template <int RowsPerWarp>
+__global__ __launch_bounds__(128) void gated_norm_quantize_fp16_tiled_kernel(
+    const uint2* __restrict__ input, const uint2* __restrict__ gate,
+    const uint2* __restrict__ weight, uint32_t* __restrict__ quantized,
+    int rows, float epsilon, float inverse_scale) {
+  const int lane = threadIdx.x & 31;
+  const long long first_row = static_cast<long long>(blockIdx.x) * (4 * RowsPerWarp)
+                            + (threadIdx.x >> 5) * RowsPerWarp;
+  if (first_row >= rows) return;
+  const int count = min(RowsPerWarp, static_cast<int>(rows - first_row));
+  const uint2 w = weight[lane];
+  long long index = first_row * 32 + lane;
+#pragma unroll 1
+  for (int row = 0; row < count; ++row, index += 32) {
+    const uint2 x = input[index];
+    const uint2 z = gate[index];
+    float transposed[4] = {
+        gdn_half4_get<0>(x), gdn_half4_get<1>(x), gdn_half4_get<2>(x), gdn_half4_get<3>(x)};
+    // Map to scalar logical lane ((lane & 7) * 4 + lane / 8), preserving
+    // both the four-term accumulation and the subsequent reduction order.
+    gdn_norm_transpose<1>(transposed, lane);
+    gdn_norm_transpose<2>(transposed, lane);
+    float total = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < 4; ++slot)
+      total += transposed[slot] * transposed[slot];
+    total += __shfl_xor_sync(0xffffffffu, total, 4);
+    total += __shfl_xor_sync(0xffffffffu, total, 2);
+    total += __shfl_xor_sync(0xffffffffu, total, 1);
+    total += __shfl_xor_sync(0xffffffffu, total, 16);
+    total += __shfl_xor_sync(0xffffffffu, total, 8);
+    total = __shfl_sync(0xffffffffu, total, 0);
+    const float scale = rsqrtf(total / 128.0f + epsilon);
+    quantized[index] = gdn_gated_half_fp8<0>(x, z, w, scale, inverse_scale) |
+                       (gdn_gated_half_fp8<1>(x, z, w, scale, inverse_scale) << 8) |
+                       (gdn_gated_half_fp8<2>(x, z, w, scale, inverse_scale) << 16) |
+                       (gdn_gated_half_fp8<3>(x, z, w, scale, inverse_scale) << 24);
+  }
+}
+#endif  // APXINF_STORAGE_FP16
+
 __global__ void widen_f16_to_bf16_kernel(const __half* __restrict__ input,
                                          Storage* __restrict__ output,
                                          long long count) {
@@ -1177,6 +1256,124 @@ __global__ __launch_bounds__(32 * Warps, 8) void fused_conv_prepare_temporal4_oc
   }
 }
 
+template <int Tap>
+__device__ __forceinline__ uint2 gdn_conv_history(uint2 c0, uint2 c1, uint2 c2, uint2 c3) {
+  constexpr int shift = 16 * (Tap & 1);
+  const unsigned a = Tap < 2 ? c0.x : c0.y;
+  const unsigned b = Tap < 2 ? c1.x : c1.y;
+  const unsigned c = Tap < 2 ? c2.x : c2.y;
+  const unsigned d = Tap < 2 ? c3.x : c3.y;
+  return make_uint2(((a >> shift) & 0xffffu) | ((b >> shift) << 16),
+                    ((c >> shift) & 0xffffu) | ((d >> shift) << 16));
+}
+
+template <int Slot>
+__device__ __forceinline__ __half gdn_conv_silu4(
+    uint2 h0, uint2 h1, uint2 h2, uint2 x, uint2 taps) {
+  float acc = 0.0f;
+  acc += gdn_half4_get<Slot>(h0) * gdn_half4_get<0>(taps);
+  acc += gdn_half4_get<Slot>(h1) * gdn_half4_get<1>(taps);
+  acc += gdn_half4_get<Slot>(h2) * gdn_half4_get<2>(taps);
+  acc += gdn_half4_get<Slot>(x) * gdn_half4_get<3>(taps);
+  return Precision::round(acc / (1.0f + __expf(-acc)));
+}
+
+__device__ __forceinline__ unsigned gdn_pack_half_pair(__half a, __half b) {
+  return static_cast<unsigned>(__half_as_ushort(a)) |
+         (static_cast<unsigned>(__half_as_ushort(b)) << 16);
+}
+
+// Four homogeneous heads per CTA; each lane advances a packed four-channel
+// history through the tile, reading the halo and filter only at tile entry.
+template <int TileTokens>
+__global__ __launch_bounds__(128, 8) void fused_conv_prepare_fp16_tiled_kernel(
+    const uint2* __restrict__ input, const uint2* __restrict__ weights,
+    const uint2* __restrict__ initial_window, uint2* __restrict__ query,
+    uint2* __restrict__ key, uint2* __restrict__ value,
+    const float* __restrict__ decay, float* __restrict__ alpha,
+    int tokens, float epsilon) {
+  constexpr int source_step = 64 * 32;
+  const int lane = threadIdx.x & 31;
+  const int head = blockIdx.x * 4 + (threadIdx.x >> 5);
+  const int first_token = blockIdx.y * TileTokens;
+  const int count = min(TileTokens, tokens - first_token);
+  const int group = head * 32 + lane;
+  const int channel = 4 * group;
+  const uint2 w0 = weights[channel];
+  const uint2 w1 = weights[channel + 1];
+  const uint2 w2 = weights[channel + 2];
+  const uint2 w3 = weights[channel + 3];
+  long long source = static_cast<long long>(first_token) * source_step + group;
+  uint2 h0, h1, h2;
+  if (first_token == 0) {
+    const uint2 c0 = initial_window[channel];
+    const uint2 c1 = initial_window[channel + 1];
+    const uint2 c2 = initial_window[channel + 2];
+    const uint2 c3 = initial_window[channel + 3];
+    h0 = gdn_conv_history<1>(c0, c1, c2, c3);
+    h1 = gdn_conv_history<2>(c0, c1, c2, c3);
+    h2 = gdn_conv_history<3>(c0, c1, c2, c3);
+  } else {
+    h0 = input[source - 3 * source_step];
+    h1 = input[source - 2 * source_step];
+    h2 = input[source - source_step];
+  }
+  uint2 x = input[source];
+  const bool qk = head < 32;
+  const int out_step = (qk ? 16 : 32) * 32;
+  uint2* const dest = head < 16 ? query : (qk ? key : value);
+  long long dest_index = static_cast<long long>(first_token) * out_step +
+                         (head & (qk ? 15 : 31)) * 32 + lane;
+#pragma unroll 1
+  for (int step = 0; step < count; ++step) {
+    const uint2 next = step + 1 < count ? input[source + source_step] : make_uint2(0, 0);
+    __half y0 = gdn_conv_silu4<0>(h0, h1, h2, x, w0);
+    __half y1 = gdn_conv_silu4<1>(h0, h1, h2, x, w1);
+    __half y2 = gdn_conv_silu4<2>(h0, h1, h2, x, w2);
+    __half y3 = gdn_conv_silu4<3>(h0, h1, h2, x, w3);
+    if (qk) {
+      const float f0 = __half2float(y0), f1 = __half2float(y1);
+      const float f2 = __half2float(y2), f3 = __half2float(y3);
+      float s0 = f0 * f0, s1 = f1 * f1, s2 = f2 * f2, s3 = f3 * f3;
+      // Each group of eight lanes holds an original 32-channel part. The
+      // first three scalar reduction stages (16,8,4) now exchange lanes;
+      // the last two (2,1) combine slots locally in the same order.
+#pragma unroll
+      for (int d = 4; d > 0; d >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, d, 8);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, d, 8);
+        s2 += __shfl_xor_sync(0xffffffffu, s2, d, 8);
+        s3 += __shfl_xor_sync(0xffffffffu, s3, d, 8);
+      }
+      const float part = (s0 + s2) + (s1 + s3);
+      float total = __shfl_sync(0xffffffffu, part, 0);
+      total += __shfl_sync(0xffffffffu, part, 8);
+      total += __shfl_sync(0xffffffffu, part, 16);
+      total += __shfl_sync(0xffffffffu, part, 24);
+      const float inv = rsqrtf(total + epsilon);
+      y0 = __float2half_rn(f0 * inv);
+      y1 = __float2half_rn(f1 * inv);
+      y2 = __float2half_rn(f2 * inv);
+      y3 = __float2half_rn(f3 * inv);
+    }
+    dest[dest_index] = make_uint2(gdn_pack_half_pair(y0, y1), gdn_pack_half_pair(y2, y3));
+    dest_index += out_step;
+    source += source_step;
+    h0 = h1;
+    h1 = h2;
+    h2 = x;
+    x = next;
+  }
+  // A single warp processes all 32 V heads' alpha values for this tile,
+  // using a full coalesced warp load/store rather than one scalar per warp.
+  if (head == 32) {
+    long long index = static_cast<long long>(first_token) * 32 + lane;
+#pragma unroll 1
+    for (int step = 0; step < count; ++step, index += 32)
+      alpha[index] = __expf(decay[index]);
+  }
+}
+
 // One warp owns a head over four tokens. All warps of a CTA have
 // the same Q/K vs V role. No head loop or inter-warp synchronization.
 __global__ void conv_head_tile(
@@ -1381,13 +1578,25 @@ int gdn_conv_prepare(const void* input, const void* weight,
     return -1;
   const int channels = static_cast<int>(channel_count);
   const int head_groups = (2 * k_heads + v_heads + 79) / 80;
-  const bool temporal4 = tokens >= 1024 && tokens % 4 == 0 &&
+  const bool temporal_disjoint = tokens >= 1024 &&
       (APXINF_STORAGE_FP16 || tokens == 4096) && k_heads == 16 && v_heads == 32 &&
       conv_temporal_storage_disjoint(input, weight, window, q_out, k_out, v_out,
                                      decay, alpha, tokens);
+  const bool temporal4 = temporal_disjoint && tokens % 4 == 0;
 #if APXINF_STORAGE_FP16
-  // Short grids need more independent warps. Keep temporal4 for long sequences.
-  if (tokens >= 64 && tokens < 1024 && tokens % 4 == 0 && k_heads == 16 && v_heads == 32 &&
+  constexpr int tile_tokens = GDN_PREFILL_T_TILE;
+  const int time_tiles = (tokens - 1) / tile_tokens + 1;
+  if (temporal_disjoint && time_tiles <= 65535 &&
+      ((reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(weight) |
+        reinterpret_cast<uintptr_t>(window) | reinterpret_cast<uintptr_t>(q_out) |
+        reinterpret_cast<uintptr_t>(k_out) | reinterpret_cast<uintptr_t>(v_out)) & 7u) == 0 &&
+      fp16_conv_read_ahead_enabled() && fp16_conv_vector_taps_enabled()) {
+    fused_conv_prepare_fp16_tiled_kernel<tile_tokens><<<dim3(16, time_tiles), 128, 0, stream>>>(
+        static_cast<const uint2*>(input), static_cast<const uint2*>(weight),
+        static_cast<const uint2*>(window), static_cast<uint2*>(q_out),
+        static_cast<uint2*>(k_out), static_cast<uint2*>(v_out),
+        static_cast<const float*>(decay), static_cast<float*>(alpha), tokens, epsilon);
+  } else if (tokens >= 64 && tokens < 1024 && tokens % 4 == 0 && k_heads == 16 && v_heads == 32 &&
       (reinterpret_cast<uintptr_t>(weight) & 7u) == 0 &&
       conv_temporal_storage_disjoint(input, weight, window, q_out,
           k_out, v_out, decay, alpha, tokens) &&
