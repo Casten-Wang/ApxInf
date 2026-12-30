@@ -211,9 +211,8 @@ fn fused_routed_moe_concurrent_routed_impl(
 }
 
 /// Update the FP16 residual and normalize its rounded value for the next mixer.
-/// With `fp8_target = (output, input_scale, write_half)`, return `true` only
-/// if the fused kernel populated `output`. The FP16 norm is written unless
-/// the FP8 kernel ran with `write_half` set to `false`.
+/// Returns `(fp8_prepared, ab_prepared)`. For a GDN A/B target, the FP16
+/// norm remains available to the caller unless both fused outputs are ready.
 pub fn routed_moe_finish_norm(
     ctx: &CudaContext,
     args: RoutedMoeAddSharedArgs<'_>,
@@ -221,20 +220,22 @@ pub fn routed_moe_finish_norm(
     normalized: &Tensor,
     epsilon: f32,
     fp8_target: Option<(&Tensor, f32, bool)>,
-) -> Result<bool> {
+    gdn_ab_target: Option<(&Tensor, &Tensor, &Tensor, &Tensor)>,
+) -> Result<(bool, bool)> {
     use crate::ffi::abi::{moe as abi, status};
     use crate::ops::gemm::contracts::tensor_storage;
+    let hidden = args.output.clone();
+    let inputs = [args.routed_output, args.shared_output, args.shared_gate_logits, weight];
     let outputs = [
-        &*args.output,
+        &hidden,
         normalized,
         fp8_target.map_or(normalized, |(fp8, _, _)| fp8),
     ];
     super::cuda_contracts::validate_aliases(
         ctx,
-        &[args.routed_output, args.shared_output, args.shared_gate_logits, weight],
+        &inputs,
         &outputs[..2 + usize::from(fp8_target.is_some())],
     )?;
-    let hidden = args.output.clone();
     let args = super::cuda_contracts::normalize_reduce_shared_residual(ctx, args)?;
     let rows = args.spec.tokens as usize;
     let w = tensor_storage(ctx, weight, DType::F16, &[2048])?;
@@ -260,7 +261,7 @@ pub fn routed_moe_finish_norm(
     if !use_finish_norm || (fp8.is_some() && !use_fp8) {
         launch::reduce_shared_residual(ctx, args)?;
         crate::ops::mlp::rms_norm(ctx, &hidden, weight, normalized, epsilon)?;
-        return Ok(false);
+        return Ok((false, false));
     }
     crate::workspace::validate_capture_target(ctx.device_id(), b.stream as usize)?;
     for buffer in args.storage.iter().chain([&w, &y]) {
@@ -268,18 +269,58 @@ pub fn routed_moe_finish_norm(
     }
     if let Some((out, _, inv, write_half)) = fp8 {
         crate::workspace::retain_buffer(&out);
-        let half_out = if write_half { y.ptr() } else { std::ptr::null_mut() };
+        if let (false, Some((aw, bw, a, b_out)), Some((fp8_tensor, _, _))) =
+            (write_half, gdn_ab_target, fp8_target)
+        {
+            let ab_buffers = || {
+                super::cuda_contracts::validate_aliases(
+                    ctx,
+                    &[inputs[0], inputs[1], inputs[2], weight, aw, bw],
+                    &[&hidden, normalized, fp8_tensor, a, b_out],
+                ).ok()?;
+                let aw = tensor_storage(ctx, aw, DType::F16, &[32, 2048]).ok()?;
+                let bw = tensor_storage(ctx, bw, DType::F16, &[32, 2048]).ok()?;
+                let a = tensor_storage(ctx, a, DType::F16, &[rows, 32]).ok()?;
+                let b_out = tensor_storage(ctx, b_out, DType::F16, &[rows, 32]).ok()?;
+                let addresses = aw.ptr() as usize | bw.ptr() as usize
+                    | a.ptr() as usize | b_out.ptr() as usize;
+                (addresses & 15 == 0).then_some([aw, bw, a, b_out])
+            };
+            if let Some([aw, bw, a, b_out]) = ab_buffers() {
+                for buffer in [&aw, &bw, &a, &b_out] {
+                    crate::workspace::retain_buffer(buffer);
+                }
+                let code = unsafe {
+                    abi::apxinf_moe_finish_norm_fp8_ab_f16(
+                        ctx.runtime(), &args.spec, b, w.ptr(), out.ptr(),
+                        aw.ptr(), bw.ptr(), a.ptr(), b_out.ptr(), epsilon, inv,
+                    )
+                };
+                // APXINF_STATUS_UNSUPPORTED is returned before any launch.
+                const UNSUPPORTED: i32 = 2;
+                if code != UNSUPPORTED {
+                    status::check(code)?;
+                    return Ok((true, true));
+                }
+            }
+        }
+        // A GDN with no prepared A/B still needs the FP16 norm.
+        let half_out = if write_half || gdn_ab_target.is_some() {
+            y.ptr()
+        } else {
+            std::ptr::null_mut()
+        };
         unsafe {
             status::check(abi::apxinf_moe_finish_norm_fp8_f16(
                 ctx.runtime(), &args.spec, b, w.ptr(), half_out, out.ptr(), epsilon, inv,
             ))?;
         }
-        return Ok(true);
+        return Ok((true, false));
     }
     unsafe {
         status::check(abi::apxinf_moe_finish_norm_f16(
             ctx.runtime(), &args.spec, b, w.ptr(), y.ptr(), epsilon,
         ))?;
     }
-    Ok(false)
+    Ok((false, false))
 }

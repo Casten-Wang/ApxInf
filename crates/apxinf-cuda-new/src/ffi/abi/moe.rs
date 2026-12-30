@@ -223,6 +223,19 @@ unsafe extern "C" {
         normalized: *mut c_void,
         epsilon: f32,
     ) -> i32;
+    pub(crate) fn apxinf_moe_finish_norm_fp8_ab_f16(
+        runtime: Runtime,
+        spec: *const CombineSpec,
+        bindings: *const AddSharedBindings,
+        weight: *const c_void,
+        fp8_out: *mut c_void,
+        a_weight: *const c_void,
+        b_weight: *const c_void,
+        a_out: *mut c_void,
+        b_out: *mut c_void,
+        epsilon: f32,
+        inv_scale: f32,
+    ) -> i32;
     pub(crate) fn apxinf_moe_finish_norm_fp8_f16(
         runtime: Runtime,
         spec: *const CombineSpec,

@@ -943,17 +943,13 @@ apxinf_status_t moe_add_shared(
   });
 }
 
-template <bool WriteHalf, bool WriteFp8>
-__global__ void finish_norm(const __half2* __restrict__ expanded,
-    const __half2* __restrict__ shared,const __half* __restrict__ gates,
-    __half2* __restrict__ hidden,const __half2* __restrict__ weight,
-    __half2* __restrict__ normalized,uint8_t* __restrict__ fp8_out,
-    float eps,float inv_scale) {
-  __shared__ float partial[33];
-  int tid=threadIdx.x,token=blockIdx.x;
+static __device__ __forceinline__ float finish_residual_rms(
+    const __half2* __restrict__ expanded, const __half2* __restrict__ shared,
+    const __half* __restrict__ gates, __half2* __restrict__ hidden,
+    int token, float eps, float* partial, __half2 (&residual)[2]) {
+  int tid=threadIdx.x;
   float logit=__half2float(gates[token]);
   float gate=logit>=0.f?1.f/(1.f+expf(-logit)):expf(logit)/(1.f+expf(logit));
-  __half2 residual[2];
   #pragma unroll
   for(int j=0;j<2;j++){
     int col=tid+j*512, idx=token*1024+col;
@@ -989,22 +985,39 @@ __global__ void finish_norm(const __half2* __restrict__ expanded,
     if(!tid)partial[32]=rsqrtf(__fadd_rn(__fmul_rn(total,1.f/2048),eps));
   }
   __syncthreads();
+  return partial[32];
+}
+
+static __device__ __forceinline__ uint16_t finish_norm_fp8_bits(__half2 norm, float inv_scale) {
+  // Quantize the rounded FP16 value, just as the standalone quantizer does.
+  const float2 nf = __half22float2(norm);
+  const uint8_t lo = __nv_cvt_float_to_fp8(nf.x*inv_scale, __NV_SATFINITE, __NV_E4M3);
+  const uint8_t hi = __nv_cvt_float_to_fp8(nf.y*inv_scale, __NV_SATFINITE, __NV_E4M3);
+  return uint16_t(lo) | (uint16_t(hi) << 8);
+}
+
+template <bool WriteHalf, bool WriteFp8>
+__global__ void finish_norm(const __half2* __restrict__ expanded,
+    const __half2* __restrict__ shared,const __half* __restrict__ gates,
+    __half2* __restrict__ hidden,const __half2* __restrict__ weight,
+    __half2* __restrict__ normalized,uint8_t* __restrict__ fp8_out,
+    float eps,float inv_scale) {
+  __shared__ float partial[33];
+  int tid=threadIdx.x,token=blockIdx.x;
+  __half2 residual[2];
+  const float inv_rms = finish_residual_rms(expanded, shared, gates, hidden, token, eps,
+                                            partial, residual);
   #pragma unroll
   for(int j=0;j<2;j++){
     int col=tid+j*512;
     float2 r=__half22float2(residual[j]),w=__half22float2(weight[col]);
-    __half2 s=__floats2half2_rn(r.x*partial[32],r.y*partial[32]);
+    __half2 s=__floats2half2_rn(r.x*inv_rms,r.y*inv_rms);
     __half2 g=__floats2half2_rn(1.f+w.x,1.f+w.y);
     const int idx=token*1024+col;
     const __half2 norm=__hmul2_rn(s,g);
     if constexpr (WriteHalf) normalized[idx]=norm;
-    if constexpr (WriteFp8) {
-      // Quantize the rounded FP16 value, just as the standalone quantizer does.
-      const float2 nf=__half22float2(norm);
-      const uint8_t q0=__nv_cvt_float_to_fp8(nf.x*inv_scale,__NV_SATFINITE,__NV_E4M3);
-      const uint8_t q1=__nv_cvt_float_to_fp8(nf.y*inv_scale,__NV_SATFINITE,__NV_E4M3);
-      reinterpret_cast<uint16_t*>(fp8_out)[idx]=uint16_t(q0)|(uint16_t(q1)<<8);
-    }
+    if constexpr (WriteFp8) reinterpret_cast<uint16_t*>(fp8_out)[idx] =
+        finish_norm_fp8_bits(norm, inv_scale);
   }
 }
 
@@ -1049,6 +1062,125 @@ extern "C" apxinf_status_t apxinf_moe_finish_norm_fp8_f16(
     } else {
       launch_finish_norm<false, true>(runtime, spec, b, weight, nullptr, fp8_out, epsilon, inv_scale);
     }
+  });
+}
+
+namespace {
+constexpr int kAbTileTokens = 32;
+constexpr int kAbThreads = 512;
+constexpr int kAbNormStride = 1028;  // half2 pairs, including four padding pairs
+constexpr int kAbSmemBytes = (kAbTileTokens * kAbNormStride + 64) * sizeof(uint32_t);
+
+__global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
+    const __half2* __restrict__ shared, const __half* __restrict__ gates,
+    __half2* __restrict__ hidden, const __half2* __restrict__ weight,
+    uint16_t* __restrict__ fp8_out, const uint32_t* a_weight, const uint32_t* b_weight,
+    __half2* a_out, __half2* b_out, int tokens, float eps, float inv_scale) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  extern __shared__ __align__(16) unsigned char workspace[];
+  auto* norm = reinterpret_cast<__half2*>(workspace);
+  auto* partial = reinterpret_cast<float*>(workspace + kAbTileTokens * kAbNormStride * 4);
+  const int tid = threadIdx.x;
+  const int row_base = blockIdx.x * kAbTileTokens;
+  const int valid_rows = min(kAbTileTokens, tokens - row_base);
+  const float2 w0 = __half22float2(weight[tid]);
+  const float2 w1 = __half22float2(weight[tid + kAbThreads]);
+  const __half2 gamma[2] = {__floats2half2_rn(1.f + w0.x, 1.f + w0.y),
+                           __floats2half2_rn(1.f + w1.x, 1.f + w1.y)};
+  for (int r = 0; r < valid_rows; ++r) {
+    const int token = row_base + r;
+    __half2 residual[2];
+    // The next row cannot overwrite partial[32] until all threads reach
+    // its first barrier, after all reads of the previous row's inv_rms.
+    const float inv_rms = finish_residual_rms(expanded, shared, gates, hidden, token,
+                                              eps, partial, residual);
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const int col = tid + j * kAbThreads;
+      const float2 h = __half22float2(residual[j]);
+      const __half2 scaled = __floats2half2_rn(h.x * inv_rms, h.y * inv_rms);
+      const __half2 value = __hmul2_rn(scaled, gamma[j]);
+      norm[r * kAbNormStride + col] = value;
+      fp8_out[token * 1024 + col] = finish_norm_fp8_bits(value, inv_scale);
+    }
+  }
+  for (int r = valid_rows; r < kAbTileTokens; ++r) {
+    const __half2 zero = __floats2half2_rn(0.f, 0.f);
+    norm[r * kAbNormStride + tid] = zero;
+    norm[r * kAbNormStride + tid + kAbThreads] = zero;
+  }
+  __syncthreads();
+  // Each of the 16 warps owns a 16x8 tile in the combined 32x64 output.
+  const int warp = tid >> 5;
+  const int group = (tid & 31) >> 2;
+  const int lane4 = tid & 3;
+  const int tile_row = (warp >> 3) * 16 + group;
+  const int n_tile = warp & 7;
+  const int n_base = (n_tile & 3) * 8;
+  const auto* w = (n_tile < 4 ? a_weight : b_weight) + (n_base + group) * 1024 + lane4;
+  auto* out = n_tile < 4 ? a_out : b_out;
+  // Each of the eight groups accesses a distinct four-bank range.
+  const auto* x = reinterpret_cast<const uint32_t*>(workspace) + tile_row * kAbNormStride + lane4;
+  float c0 = 0.f, c1 = 0.f, c2 = 0.f, c3 = 0.f;
+  #pragma unroll 4
+  for (int k = 0; k < 1024; k += 8) {  // K in FP16 pairs
+    const uint32_t x0 = x[k];
+    const uint32_t x1 = x[k + 8 * kAbNormStride];
+    const uint32_t x2 = x[k + 4];
+    const uint32_t x3 = x[k + 8 * kAbNormStride + 4];
+    const uint32_t w0 = w[k], w1 = w[k + 4];
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(w0), "r"(w1));
+  }
+  const int col = n_base / 2 + lane4;
+  if (tile_row < valid_rows)
+    out[(row_base + tile_row) * 16 + col] = __floats2half2_rn(c0, c1);
+  if (tile_row + 8 < valid_rows)
+    out[(row_base + tile_row + 8) * 16 + col] = __floats2half2_rn(c2, c3);
+#endif
+}
+}  // namespace
+
+extern "C" apxinf_status_t apxinf_moe_finish_norm_fp8_ab_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* b, const void* weight, void* fp8_out,
+    const void* a_weight, const void* b_weight, void* a_out, void* b_out,
+    float epsilon, float inv_scale) {
+  return apxinf::framework::abi_boundary([&] {
+    const auto aligned = [](const void* p) {
+      return p && (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+    };
+    if (!runtime || !spec || !b || !aligned(weight) || !aligned(fp8_out) ||
+        !aligned(a_weight) || !aligned(b_weight) || !aligned(a_out) || !aligned(b_out) ||
+        !(epsilon > 0.f) || !std::isfinite(epsilon) ||
+        !(inv_scale > 0.f) || !std::isfinite(inv_scale))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm A/B binding");
+    validate_combine_spec(*spec);
+    if (spec->dtype != APXINF_DTYPE_F16 || spec->hidden != 2048 ||
+        spec->top_k != 8 || spec->tokens > INT_MAX / 8192 ||
+        !aligned(b->routed_output) || !aligned(b->shared_output) ||
+        !aligned(b->shared_gate_logits) || !aligned(b->output))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm A/B binding");
+    using apxinf::framework::check_cuda;
+    check_cuda(cudaSetDevice(runtime->device));
+    int optin = 0;
+    check_cuda(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin,
+                                      runtime->device));
+    if (optin < kAbSmemBytes)
+      throw Failure(APXINF_STATUS_UNSUPPORTED, "insufficient shared memory for MoE RMSNorm A/B");
+    check_cuda(cudaFuncSetAttribute(finish_norm_fp8_ab,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, kAbSmemBytes));
+    const int blocks = (spec->tokens + kAbTileTokens - 1) / kAbTileTokens;
+    finish_norm_fp8_ab<<<blocks, kAbThreads, kAbSmemBytes, reinterpret_cast<cudaStream_t>(b->stream)>>>(
+        static_cast<const __half2*>(b->routed_output),
+        static_cast<const __half2*>(b->shared_output), static_cast<const __half*>(b->shared_gate_logits),
+        static_cast<__half2*>(b->output), static_cast<const __half2*>(weight),
+        static_cast<uint16_t*>(fp8_out), static_cast<const uint32_t*>(a_weight),
+        static_cast<const uint32_t*>(b_weight), static_cast<__half2*>(a_out),
+        static_cast<__half2*>(b_out), spec->tokens, epsilon, inv_scale);
+    check_cuda(cudaGetLastError());
   });
 }
 

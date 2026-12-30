@@ -437,7 +437,7 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
     ) -> Result<()> {
-        self.run_impl(ctx, weights, input, None, None, false, None).map(|_| ())
+        self.run_impl(ctx, weights, input, None, None, false, None, None).map(|_| ())
     }
 
     /// Add the rounded MoE result into a caller-owned residual.
@@ -459,7 +459,7 @@ impl BaseMoeScratch {
                 "MoE residual",
             )?;
             let mut residual = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
-            self.run_impl(ctx, weights, input, Some(&mut residual), None, false, None)
+            self.run_impl(ctx, weights, input, Some(&mut residual), None, false, None, None)
                 .map(|_| ())
         } else {
             self.run(ctx, weights, input)?;
@@ -511,7 +511,7 @@ impl BaseMoeScratch {
             },
         )?;
         self.routed_input_prepared = true;
-        self.run_impl(ctx, weights, normalized, Some(&mut hidden), None, true, None)?;
+        self.run_impl(ctx, weights, normalized, Some(&mut hidden), None, true, None, None)?;
         Ok(true)
     }
 
@@ -581,7 +581,8 @@ impl BaseMoeScratch {
         next_norm: Option<(&Tensor, f32)>,
         shared_input_prepared: bool,
         next_fp8_target: Option<(&Tensor, f32, bool)>,
-    ) -> Result<bool> {
+        next_gdn_ab: Option<(&Tensor, &Tensor, &Tensor, &Tensor)>,
+    ) -> Result<(bool, bool)> {
         if self.tokens > 4 && self.output.dtype() == DType::F16
             && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
         {
@@ -589,7 +590,7 @@ impl BaseMoeScratch {
             let mut hidden = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
             self.run_impl(
                 ctx, weights, normalized, Some(&mut hidden), next_norm, shared_input_prepared,
-                next_fp8_target,
+                next_fp8_target, next_gdn_ab,
             )
         } else {
             debug_assert!(!shared_input_prepared);
@@ -597,7 +598,7 @@ impl BaseMoeScratch {
             if let Some((next_weight, epsilon)) = next_norm {
                 ops::mlp::rms_norm(ctx, residual, next_weight, normalized, epsilon)?;
             }
-            Ok(false)
+            Ok((false, false))
         }
     }
 
@@ -610,7 +611,8 @@ impl BaseMoeScratch {
         next_norm: Option<(&Tensor, f32)>,
         shared_input_prepared: bool,
         next_fp8_target: Option<(&Tensor, f32, bool)>,
-    ) -> Result<bool> {
+        next_gdn_ab: Option<(&Tensor, &Tensor, &Tensor, &Tensor)>,
+    ) -> Result<(bool, bool)> {
         let routed_input_prepared = std::mem::take(&mut self.routed_input_prepared);
         let storage = self.output.dtype();
         self.validate(ctx, weights, input)?;
@@ -626,7 +628,7 @@ impl BaseMoeScratch {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
                 if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), true,
                     shared_input_prepared, routed_input_prepared)? {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
             }
         }
@@ -639,7 +641,7 @@ impl BaseMoeScratch {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
                 if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), false,
                     shared_input_prepared, routed_input_prepared)? {
-                    return Ok(false);
+                    return Ok((false, false));
                 }
             }
         }
@@ -755,7 +757,7 @@ impl BaseMoeScratch {
                     &self.shared_output,
                     residual.unwrap_or(&mut self.output),
                     add_residual,
-                ).map(|_| false);
+                ).map(|_| (false, false));
             }
             // Keep the cuBLAS gate reduction order: a fused FP32 dot
             // changed the long-prefill result during verification.
@@ -781,6 +783,7 @@ impl BaseMoeScratch {
                     input,
                     epsilon,
                     next_fp8_target,
+                    next_gdn_ab,
                 );
             }
             return (if expanded {
@@ -797,7 +800,7 @@ impl BaseMoeScratch {
                     shared_gate_logits: &shared_gate_logits,
                     output: residual.unwrap_or(&mut self.output),
                 },
-            ).map(|_| false);
+            ).map(|_| (false, false));
         }
 
         let (expert_gate, expert_up, expert_down) = match &weights.routed_experts {
@@ -1178,7 +1181,7 @@ impl BaseMoeScratch {
                 output: &mut self.output,
             },
         )?;
-        Ok(false)
+        Ok((false, false))
     }
 
     fn uses_fused_edge_route(
@@ -1941,7 +1944,12 @@ impl GdnScratch {
         &self.fp8_qkv_input
     }
 
-    /// Run all four BF16 projections, exact prompt GDN state update, gated
+    /// Next-layer output staging; the current mixer has consumed A/B before MoE.
+    pub(super) fn ab_outputs(&self) -> (&Tensor, &Tensor) {
+        (&self.a, &self.b)
+    }
+
+    /// Run the input projections (unless precomputed), prompt state update, gated
     /// normalization, and the output projection on CUDA.
     pub fn prefill(
         &mut self,
@@ -1950,8 +1958,9 @@ impl GdnScratch {
         state: &GdnState,
         normalized_hidden: &Tensor,
         prequantized_fp8: bool,
+        precomputed_ab: bool,
     ) -> Result<()> {
-        self.prefill_impl(ctx, weights, state, normalized_hidden, None, prequantized_fp8)
+        self.prefill_impl(ctx, weights, state, normalized_hidden, None, prequantized_fp8, precomputed_ab)
     }
 
     pub(super) fn prefill_with_checkpoints(
@@ -1962,7 +1971,7 @@ impl GdnScratch {
         normalized_hidden: &Tensor,
         checkpoints: &GdnStateCheckpoints,
     ) -> Result<()> {
-        self.prefill_impl(ctx, weights, state, normalized_hidden, Some(checkpoints), false)
+        self.prefill_impl(ctx, weights, state, normalized_hidden, Some(checkpoints), false, false)
     }
 
     fn prefill_impl(
@@ -1973,6 +1982,7 @@ impl GdnScratch {
         normalized_hidden: &Tensor,
         checkpoints: Option<&GdnStateCheckpoints>,
         prequantized_fp8: bool,
+        precomputed_ab: bool,
     ) -> Result<()> {
         let storage = self.output.dtype();
         self.validate(ctx, weights, state, normalized_hidden)?;
@@ -1981,7 +1991,7 @@ impl GdnScratch {
                 "Qwen3.5 GDN checkpoint rows do not match the token profile",
             ));
         }
-        self.project(ctx, weights, normalized_hidden, prequantized_fp8)?;
+        self.project(ctx, weights, normalized_hidden, prequantized_fp8, precomputed_ab)?;
         let z = view(
             &self.z,
             vec![self.tokens, ops::QWEN35_GDN_VALUE_WIDTH],
@@ -2145,7 +2155,7 @@ impl GdnScratch {
             ));
         }
         self.validate(ctx, weights, state, normalized_hidden)?;
-        self.project(ctx, weights, normalized_hidden, false)
+        self.project(ctx, weights, normalized_hidden, false, false)
     }
 
     /// Validate the fixed one-row projection contract before the projection
@@ -2341,7 +2351,13 @@ impl GdnScratch {
         weights: &DeviceGdnWeights,
         input: &Tensor,
         prequantized_fp8: bool,
+        precomputed_ab: bool,
     ) -> Result<()> {
+        if precomputed_ab && (!prequantized_fp8 || self.tokens <= 4
+            || weights.in_proj_qkv.input_scale.to_bits() != weights.in_proj_z.input_scale.to_bits())
+        {
+            return Err(invalid("precomputed GDN A/B requires the shared FP8 input"));
+        }
         if let Some(scale) = paired_gdn_input_scale(
             self.output.dtype(),
             self.tokens,
@@ -2384,7 +2400,11 @@ impl GdnScratch {
                 self.tokens,
                 self.scalar_projection_order,
             )?;
-            self.project_ab(ctx, weights, input)
+            if precomputed_ab {
+                Ok(())
+            } else {
+                self.project_ab(ctx, weights, input)
+            }
         } else {
             self.project_decode_qkv(ctx, weights, input)?;
             self.project_decode_zab(ctx, weights, input)

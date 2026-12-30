@@ -1649,6 +1649,7 @@ impl Qwen35Decoder {
             && std::env::var("APXINF_QWEN35_HASH_TRACE").is_err();
         let hash_trace_enabled = pipeline_norm && hash_trace_enabled();
         let mut next_fp8_prepared = false;
+        let mut next_ab_prepared = false;
         let mut replayed_until = 0;
         for (layer_offset, (layer, resident)) in self
             .architecture
@@ -1667,12 +1668,14 @@ impl Qwen35Decoder {
                 ctx.synchronize().map_err(Error::Cuda)?;
             }
             let prequantized_fp8 = std::mem::take(&mut next_fp8_prepared);
+            let precomputed_ab = std::mem::take(&mut next_ab_prepared);
             let next_layer = if pipeline_norm {
                 weights.layers.get(layer_offset + 1)
             } else {
                 None
             };
             let next_norm = next_layer.map(|w| (&w.input_layernorm, self.rms_norm_eps));
+            let mut next_gdn_ab_weights = None;
             let next_fp8 = next_layer.and_then(|w| match &w.mixer {
                 DeviceMixerWeights::FullAttention(next)
                     if !hash_trace_enabled && attention.accepts_prequantized_prefill() =>
@@ -1683,8 +1686,14 @@ impl Qwen35Decoder {
                     if next.in_proj_qkv.input_scale.to_bits()
                         == next.in_proj_z.input_scale.to_bits() =>
                 {
-                    // A/B projections still read the FP16 norm.
-                    Some((next.in_proj_qkv.input_scale, true))
+                    let aw = &next.in_proj_a.weight;
+                    let bw = &next.in_proj_b.weight;
+                    if !hash_trace_enabled && !scratch.gdn.scalar_projection_order
+                        && aw.dtype() == DType::F16 && bw.dtype() == DType::F16
+                    {
+                        next_gdn_ab_weights = Some((aw, bw));
+                    }
+                    Some((next.in_proj_qkv.input_scale, next_gdn_ab_weights.is_none()))
                 }
                 _ => None,
             });
@@ -1885,7 +1894,10 @@ impl Qwen35Decoder {
                                     })?,
                                 None => scratch
                                     .gdn
-                                    .prefill(ctx, gdn, state, &scratch.normalized, prequantized_fp8)
+                                    .prefill(
+                                        ctx, gdn, state, &scratch.normalized,
+                                        prequantized_fp8, precomputed_ab,
+                                    )
                                     .map_err(|error| layer_error(layer.index, "GDN prefill", error))?,
                             },
                             DecoderPhase::Decode => scratch
@@ -1914,15 +1926,20 @@ impl Qwen35Decoder {
                             false
                         };
                         trace_hash("gdn_res", layer.index, &scratch.hidden);
-                        next_fp8_prepared = if fuse_prefill_residual {
+                        (next_fp8_prepared, next_ab_prepared) = if fuse_prefill_residual {
                             scratch.moe.prefill_residual_norm(
                                 ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
                                 next_norm,
                                 shared_prepared,
                                 next_fp8.map(|(scale, write_half)| (scratch.gdn.fp8_qkv_input(), scale, write_half)),
+                                next_gdn_ab_weights.map(|(aw, bw)| {
+                                    let (a, b) = scratch.gdn.ab_outputs();
+                                    (aw, bw, a, b)
+                                }),
                             )
                         } else {
-                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps).map(|_| false)
+                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                                .map(|_| (false, false))
                         }
                         .map_err(|error| layer_error(layer.index, "MoE tail", error))?;
                     }
@@ -1988,15 +2005,20 @@ impl Qwen35Decoder {
                             .map_err(|error| layer_error(layer.index, "attention MoE graph replay", error))?;
                         replayed_until = layer_offset + count;
                     } else {
-                        next_fp8_prepared = if fuse_prefill_residual {
+                        (next_fp8_prepared, next_ab_prepared) = if fuse_prefill_residual {
                             scratch.moe.prefill_residual_norm(
                                 ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
                                 next_norm,
                                 shared_prepared,
                                 next_fp8.map(|(scale, write_half)| (scratch.gdn.fp8_qkv_input(), scale, write_half)),
+                                next_gdn_ab_weights.map(|(aw, bw)| {
+                                    let (a, b) = scratch.gdn.ab_outputs();
+                                    (aw, bw, a, b)
+                                }),
                             )
                         } else {
-                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps).map(|_| false)
+                            run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
+                                .map(|_| (false, false))
                         }
                         .map_err(|error| layer_error(layer.index, "MoE tail", error))?;
                     }
