@@ -167,11 +167,27 @@ fn edge_nvfp4_scheduled(
     }
 }
 
-pub(crate) fn edge_nvfp4_expanded(ctx: &CudaContext, normalized: NormalizedEdgeNvfp4) -> Result<()> {
+pub(crate) fn edge_nvfp4_input_offsets(spec: &abi::EdgeNvfp4Spec) -> Result<(usize, usize)> {
+    let (mut fp4, mut sf) = (0, 0);
+    unsafe { status::check(abi::apxinf_moe_edge_nvfp4_input_offsets_f16(spec, &mut fp4, &mut sf))?; }
+    Ok((fp4, sf))
+}
+
+pub(crate) fn edge_nvfp4_expanded(
+    ctx: &CudaContext,
+    normalized: NormalizedEdgeNvfp4,
+    prequantized: bool,
+) -> Result<()> {
     crate::workspace::validate_capture_target(ctx.device_id(), normalized.bindings.stream as usize)?;
-    for buffer in &normalized.storage { crate::workspace::retain_buffer(buffer); }
-    unsafe { status::check(abi::apxinf_moe_edge_nvfp4_expanded_storage_f16(
-        ctx.runtime(), &normalized.spec, &normalized.bindings)) }
+    for buffer in &normalized.storage {
+        crate::workspace::retain_buffer(buffer);
+    }
+    let execute = if prequantized {
+        abi::apxinf_moe_edge_nvfp4_expanded_prequantized_storage_f16
+    } else {
+        abi::apxinf_moe_edge_nvfp4_expanded_storage_f16
+    };
+    unsafe { status::check(execute(ctx.runtime(), &normalized.spec, &normalized.bindings)) }
 }
 
 pub(crate) fn reduce_shared_residual(ctx: &CudaContext, normalized: NormalizedAddShared) -> Result<()> {

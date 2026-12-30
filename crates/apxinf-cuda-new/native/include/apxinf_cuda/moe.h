@@ -91,6 +91,18 @@ apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
     apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
     const apxinf_moe_edge_nvfp4_bindings_t* bindings);
 
+/* Compact expanded FP16 path: the caller must have populated slot zero of
+   both input buffers on this stream with the uniform expert input scale.
+   Non-compact launches quantize the original FP16 input as usual. */
+apxinf_status_t apxinf_moe_edge_nvfp4_expanded_prequantized_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings);
+
+/* Byte offsets of the row-major FP4 payload and block scales in workspace. */
+apxinf_status_t apxinf_moe_edge_nvfp4_input_offsets_f16(
+    const apxinf_moe_edge_nvfp4_spec_t* spec, size_t* input_fp4_offset,
+    size_t* input_sf_offset);
+
 apxinf_status_t apxinf_moe_reduce_shared_residual(
     apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
     const apxinf_moe_add_shared_bindings_t* bindings);

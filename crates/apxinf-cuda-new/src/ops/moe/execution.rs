@@ -141,9 +141,32 @@ pub fn small_routed_moe(ctx: &CudaContext, args: EdgeBf16DecodeMoeArgs<'_>) -> R
     launch::edge_bf16_decode(ctx, normalize_edge_bf16_decode(ctx, args)?)
 }
 
+/// Byte offsets of the row-major FP4 payload and block scales in FP16 Edge workspace.
+pub fn edge_nvfp4_moe_input_offsets(
+    config: RoutedMoeConfig,
+    tokens: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<(usize, usize)> {
+    let mut spec = super::cuda_contracts::edge_spec(config, tokens, hidden, intermediate)?;
+    spec.dtype = crate::ops::gemm::contracts::dtype(DType::F16)?;
+    launch::edge_nvfp4_input_offsets(&spec)
+}
+
 /// Produce the eight rounded FP16 route contributions without summing them.
 pub fn fused_routed_moe_expanded(ctx: &CudaContext, args: EdgeNvfp4MoeArgs<'_>) -> Result<()> {
-    launch::edge_nvfp4_expanded(ctx, super::cuda_contracts::normalize_edge_nvfp4_expanded(ctx, args)?)
+    launch::edge_nvfp4_expanded(ctx, super::cuda_contracts::normalize_edge_nvfp4_expanded(ctx, args)?, false)
+}
+
+/// As [`fused_routed_moe_expanded`], but reuse slot zero of the workspace
+/// input buffers when the native runner selects its compact gather layout.
+/// The caller must have filled both row-major buffers on this stream for the
+/// current FP16 input, using the bitwise-uniform scale of all routed experts.
+pub fn fused_routed_moe_expanded_prequantized(
+    ctx: &CudaContext,
+    args: EdgeNvfp4MoeArgs<'_>,
+) -> Result<()> {
+    launch::edge_nvfp4_expanded(ctx, super::cuda_contracts::normalize_edge_nvfp4_expanded(ctx, args)?, true)
 }
 
 pub fn routed_moe_reduce_shared_residual(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>) -> Result<()> {

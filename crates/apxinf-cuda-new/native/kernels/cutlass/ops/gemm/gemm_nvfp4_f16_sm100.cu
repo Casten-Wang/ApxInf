@@ -5,6 +5,8 @@
 #include "gemm_nvfp4_sm100_storage.cuh"
 #include "../../../../framework/runtime_internal.h"
 
+#include <cmath>
+
 namespace apxinf::cuda_new::cutlass_ops_f16 {
 namespace {
 
@@ -54,20 +56,81 @@ __device__ __forceinline__ float moe_warp_sum(float value) {
   return value;
 }
 
+__device__ __forceinline__ float routed_reciprocal_approx(float value) {
+  float result;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(value));
+  return result;
+}
+
+__device__ __forceinline__ void pack_routed_input_half_block(
+    const float (&values)[8], float maximum, int vector, int row,
+    float global_scale, float inverse_global, uint32_t* packed, uint8_t* scales) {
+  // Match quantize_f16_sm110a.cu::quantize_row, not the GemmAtom arithmetic.
+  const __nv_fp8_e4m3 sf(inverse_global * (maximum * routed_reciprocal_approx(6.0f)));
+  const float sf_back = static_cast<float>(sf);
+  const float scale = maximum != 0.0f ? routed_reciprocal_approx(sf_back * global_scale) : 0.0f;
+  uint32_t result = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float x = values[2 * i] * scale;
+    const float y = values[2 * i + 1] * scale;
+#if defined(__CUDA_ARCH_FEAT_SM110_ALL)
+    unsigned short native;
+    asm("{ .reg .b8 packed; cvt.rn.satfinite.e2m1x2.f32 packed, %2, %1; mov.b16 %0, {packed, 0}; }"
+        : "=h"(native) : "f"(x), "f"(y));
+#else
+    // Keep the TU buildable for other Blackwell images.
+    const auto native = __nv_cvt_float2_to_fp4x2(make_float2(x, y), __NV_E2M1, cudaRoundNearest);
+#endif
+    const uint32_t signs = ((__float_as_uint(x) >> 28) & 8) |
+                           ((__float_as_uint(y) >> 24) & 128);
+    result |= ((static_cast<uint32_t>(native) & 0x77) | signs) << (8 * i);
+  }
+  packed[static_cast<int64_t>(row) * (kHidden / 8) + vector] = result;
+  if ((vector & 1) == 0) {
+    scales[static_cast<int64_t>(row) * (kHidden / kScaleVec) + vector / 2] = sf.__x;
+  }
+}
+
 // Two adjacent lanes own one scale block. Each packs eight values and
-// the even lane writes the shared UE4M3 scale.
+// the even lane writes the UE4M3 scale for each requested layout.
+template <bool WriteRouted>
 __device__ __forceinline__ void pack_gate_input_half_block(
     const uint32_t (&words)[4], int vector, int row, float input_scale,
-    uint32_t* packed, uint8_t* scales, CanonicalSfConfig::LayoutSF layout) {
+    uint32_t* packed, uint8_t* scales, CanonicalSfConfig::LayoutSF layout,
+    uint32_t* routed_packed, uint8_t* routed_scales,
+    float routed_input_scale, float routed_inverse_global) {
   float values[8];
   float amax = 0.0f;
+  if constexpr (WriteRouted) {
+    // Use the same packed-half max sequence as quantize_row, including its
+    // handling of non-finite values, then reuse the maximum for GemmAtom.
+    __half2 local;
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    const float value = unpack_half(words[i / 2], i % 2);
-    values[i] = value;
-    amax = fmaxf(amax, fabsf(value));
+    for (int i = 0; i < 4; ++i) {
+      const __half2 pair = __halves2half2(
+          Precision::from_bits(static_cast<unsigned short>(words[i])),
+          Precision::from_bits(static_cast<unsigned short>(words[i] >> 16)));
+      const float2 unpacked = Precision::pair(pair);
+      values[2 * i] = unpacked.x;
+      values[2 * i + 1] = unpacked.y;
+      const __half2 magnitude = __habs2(pair);
+      local = i == 0 ? magnitude : __hmax2(local, magnitude);
+    }
+    local = __hmax2(local, __shfl_xor_sync(kFullWarp, local, 1));
+    const float maximum = Precision::load(__hmax(local.x, local.y));
+    pack_routed_input_half_block(values, maximum, vector, row, routed_input_scale,
+                                 routed_inverse_global, routed_packed, routed_scales);
+    amax = fmaxf(0.0f, maximum);  // Keep the original zero seed for GemmAtom.
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float value = unpack_half(words[i / 2], i % 2);
+      values[i] = value;
+      amax = fmaxf(amax, fabsf(value));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(kFullWarp, amax, 1));
   }
-  amax = fmaxf(amax, __shfl_xor_sync(kFullWarp, amax, 1));
   // Same scale, reciprocal and signed E2M1 conversion as emit_nvfp4_block.
   const uint8_t code = quantize_e4m3_nonnegative(amax / 6.0f / input_scale);
   const float effective = dequantize_e4m3_nonnegative(code) * input_scale;
@@ -84,11 +147,14 @@ __device__ __forceinline__ void pack_gate_input_half_block(
   }
 }
 
+template <bool WriteRouted>
 __global__ void add_rms_norm_nvfp4_f16_kernel(
     const uint4* __restrict__ addend, uint4* __restrict__ residual,
     const uint4* __restrict__ norm_weight, uint4* __restrict__ normalized,
     uint32_t* __restrict__ packed, uint8_t* __restrict__ scales,
-    int rows, float epsilon, float input_scale, CanonicalSfConfig::LayoutSF layout) {
+    int rows, float epsilon, float input_scale, CanonicalSfConfig::LayoutSF layout,
+    uint32_t* __restrict__ routed_packed, uint8_t* __restrict__ routed_scales,
+    float routed_input_scale) {
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   if (row >= rows) {
@@ -146,8 +212,13 @@ __global__ void add_rms_norm_nvfp4_f16_kernel(
   normalized[base + tid] = make_uint4(low[0], low[1], low[2], low[3]);
   normalized[base + hi] = make_uint4(high[0], high[1], high[2], high[3]);
 
-  pack_gate_input_half_block(low, tid, row, input_scale, packed, scales, layout);
-  pack_gate_input_half_block(high, hi, row, input_scale, packed, scales, layout);
+  const float routed_inverse_global = WriteRouted ? 1.0f / fmaxf(routed_input_scale, 1.0e-20f) : 0.0f;
+  pack_gate_input_half_block<WriteRouted>(low, tid, row, input_scale, packed, scales,
+                                         layout, routed_packed, routed_scales,
+                                         routed_input_scale, routed_inverse_global);
+  pack_gate_input_half_block<WriteRouted>(high, hi, row, input_scale, packed, scales,
+                                         layout, routed_packed, routed_scales,
+                                         routed_input_scale, routed_inverse_global);
 }
 
 __global__ void swiglu_split_nvfp4_prefill_f16_kernel(
@@ -196,18 +267,35 @@ int padded_scale_rows(int rows, int width) {
 
 extern "C" apxinf_status_t apxinf_add_rms_norm_nvfp4_f16(
     const void* addend, void* residual, const void* norm_weight, void* normalized,
-    void* packed, void* scales,
-    int32_t rows, float epsilon, float input_scale, cudaStream_t stream) {
+    void* packed, void* scales, void* routed_packed, void* routed_scales,
+    int32_t rows, float epsilon, float input_scale, float routed_input_scale,
+    cudaStream_t stream) {
   using namespace apxinf::cuda_new::cutlass_ops_f16;
   return apxinf::framework::abi_boundary([&] {
     const int padded_rows = padded_scale_rows(rows, kHidden);
     const auto layout = CanonicalSfConfig::tile_atom_to_shape_SFB(
         cute::make_shape(1, rows, kHidden, 1));
-    add_rms_norm_nvfp4_f16_kernel<<<padded_rows, kNormThreads, 0, stream>>>(
-        static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
-        static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
-        static_cast<uint32_t*>(packed), static_cast<uint8_t*>(scales),
-        rows, epsilon, input_scale, layout);
+    if (routed_packed != nullptr || routed_scales != nullptr) {
+      if (routed_packed == nullptr || routed_scales == nullptr ||
+          ((reinterpret_cast<uintptr_t>(routed_packed) |
+            reinterpret_cast<uintptr_t>(routed_scales)) & 15) != 0 ||
+          !std::isfinite(routed_input_scale) || routed_input_scale <= 0.0f) {
+        throw apxinf::framework::Failure(APXINF_STATUS_INVALID_ARGUMENT,
+                                         "invalid routed FP16 NVFP4 quantization bindings");
+      }
+      add_rms_norm_nvfp4_f16_kernel<true><<<padded_rows, kNormThreads, 0, stream>>>(
+          static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
+          static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
+          static_cast<uint32_t*>(packed), static_cast<uint8_t*>(scales),
+          rows, epsilon, input_scale, layout, static_cast<uint32_t*>(routed_packed),
+          static_cast<uint8_t*>(routed_scales), routed_input_scale);
+    } else {
+      add_rms_norm_nvfp4_f16_kernel<false><<<padded_rows, kNormThreads, 0, stream>>>(
+          static_cast<const uint4*>(addend), static_cast<uint4*>(residual),
+          static_cast<const uint4*>(norm_weight), static_cast<uint4*>(normalized),
+          static_cast<uint32_t*>(packed), static_cast<uint8_t*>(scales),
+          rows, epsilon, input_scale, layout, nullptr, nullptr, 0.0f);
+    }
     apxinf::framework::check_cuda(cudaGetLastError());
   });
 }

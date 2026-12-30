@@ -296,6 +296,16 @@ unsafe extern "C" {
         spec: *const EdgeNvfp4Spec,
         bindings: *const EdgeNvfp4Bindings,
     ) -> i32;
+    pub(crate) fn apxinf_moe_edge_nvfp4_expanded_prequantized_storage_f16(
+        runtime: Runtime,
+        spec: *const EdgeNvfp4Spec,
+        bindings: *const EdgeNvfp4Bindings,
+    ) -> i32;
+    pub(crate) fn apxinf_moe_edge_nvfp4_input_offsets_f16(
+        spec: *const EdgeNvfp4Spec,
+        input_fp4_offset: *mut usize,
+        input_sf_offset: *mut usize,
+    ) -> i32;
 }
 
 unsafe extern "C" {

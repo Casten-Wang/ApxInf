@@ -12,9 +12,12 @@ unsafe extern "C" {
         normalized: *mut c_void,
         packed: *mut c_void,
         scales: *mut c_void,
+        routed_packed: *mut c_void,
+        routed_scales: *mut c_void,
         rows: i32,
         epsilon: f32,
         input_scale: f32,
+        routed_input_scale: f32,
         stream: CudaStream,
     ) -> i32;
     pub(crate) fn apxinf_swiglu_split_nvfp4_prefill_f16(

@@ -20,6 +20,7 @@ pub use cuda_contracts::{
     RoutedMoeRouteArgs, RoutedMoeRouteTopkArgs,
 };
 pub use execution::{
+    edge_nvfp4_moe_input_offsets, fused_routed_moe_expanded_prequantized,
     fused_routed_moe, fused_routed_moe_expanded, fused_routed_moe_concurrent, fused_routed_moe_concurrent_routed, fused_routed_moe_available, fused_routed_moe_workspace_size,
     routed_moe_add_shared, routed_moe_add_shared_gate_f16, routed_moe_add_shared_residual,
     routed_moe_reduce_shared_residual, routed_moe_finish_norm, routed_moe_combine, routed_moe_quantized_experts, routed_moe_route,

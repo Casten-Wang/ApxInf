@@ -601,7 +601,9 @@ void ensure_store_module() {
 
 #endif
 void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
-            const apxinf_moe_edge_nvfp4_bindings_t& bindings, bool expanded = false, bool concurrent = false, const Storage* router_logits = nullptr, bool renormalize = true) {
+            const apxinf_moe_edge_nvfp4_bindings_t& bindings, bool expanded = false,
+            bool concurrent = false, const Storage* router_logits = nullptr,
+            bool renormalize = true, [[maybe_unused]] bool prequantized_input = false) {
   if (runtime == nullptr) {
     throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null Edge NVFP4 MoE runtime");
   }
@@ -734,9 +736,12 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
 #if APXINF_MOE_FP16 && defined(APXINF_NATIVE_FP4_PACKING)
     if (spec.hidden == 2048 && spec.top_k == 8 && spec.tokens > 4 &&
         properties.major == 11 && properties.minor == 0) {
-      apxinf_moe_quantize_f16_sm110a(spec.tokens,spec.hidden,grid,
-          static_cast<const __half*>(bindings.input),bindings.expert_ids,
-          bindings.input_global_scale,input_fp4,input_sf,stream,gather != nullptr);
+      // Prequantization only fills slot zero of the compact token-major input.
+      if (!(prequantized_input && gather != nullptr)) {
+        apxinf_moe_quantize_f16_sm110a(spec.tokens, spec.hidden, grid,
+            static_cast<const __half*>(bindings.input), bindings.expert_ids,
+            bindings.input_global_scale, input_fp4, input_sf, stream, gather != nullptr);
+      }
     } else
 #endif
     if (spec.hidden == 2048 && spec.top_k == 8 && spec.tokens >= static_cast<uint32_t>(grid)) {
@@ -949,6 +954,32 @@ extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_expanded_storage_f16(
       throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid expanded FP16 MoE bindings");
     }
     launch(runtime, *spec, *bindings, true);
+  });
+}
+
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_expanded_prequantized_storage_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t* spec,
+    const apxinf_moe_edge_nvfp4_bindings_t* bindings) {
+  return apxinf::framework::abi_boundary([&] {
+    validate_spec(spec);
+    if (bindings == nullptr || spec->hidden != 2048 || spec->top_k != 8) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid expanded FP16 MoE bindings");
+    }
+    launch(runtime, *spec, *bindings, true, false, nullptr, true, true);
+  });
+}
+
+extern "C" apxinf_status_t apxinf_moe_edge_nvfp4_input_offsets_f16(
+    const apxinf_moe_edge_nvfp4_spec_t* spec, size_t* input_fp4_offset, size_t* input_sf_offset) {
+  return apxinf::framework::abi_boundary([&] {
+    validate_spec(spec);
+    if (input_fp4_offset == nullptr || input_sf_offset == nullptr ||
+        input_fp4_offset == input_sf_offset) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid FP16 MoE input offset outputs");
+    }
+    const auto layout = workspace_layout(*spec);
+    *input_fp4_offset = layout.input_fp4;
+    *input_sf_offset = layout.input_sf;
   });
 }
 #endif

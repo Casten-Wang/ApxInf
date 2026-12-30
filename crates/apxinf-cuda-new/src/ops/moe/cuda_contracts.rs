@@ -318,7 +318,7 @@ pub(crate) fn normalize_edge_bf16_decode(
     })
 }
 
-fn edge_spec(
+pub(super) fn edge_spec(
     config: RoutedMoeConfig,
     tokens: usize,
     hidden: usize,

@@ -636,6 +636,8 @@ pub struct AddRmsNormNvfp4F16Args<'a> {
     pub normalized: &'a Tensor,
     pub packed: &'a Tensor,
     pub scales: &'a Tensor,
+    /// Optional row-major FP4 bytes, block scales, and uniform routed input scale.
+    pub routed: Option<(&'a Tensor, &'a Tensor, f32)>,
     pub epsilon: f32,
     pub input_scale: f32,
 }
@@ -690,10 +692,23 @@ pub fn add_rms_norm_nvfp4_f16(ctx: &CudaContext, args: AddRmsNormNvfp4F16Args<'_
     {
         return Err(invalid("FP16 MoE prefill storage/alignment mismatch"));
     }
-    validate_prefill_buffers(
-        &[&addend, &norm_weight],
-        &[&residual, &normalized, &packed, &scales],
-    )?;
+    let routed = args.routed.map(|(fp4, sf, scale)| {
+        let fp4 = tensor_storage(ctx, fp4, DType::E2M1Pair, &[rows, 1024])?;
+        let sf = tensor_storage(ctx, sf, DType::F8E4M3, &[rows, 128])?;
+        if ctx.caps().sm != 110 || !scale.is_finite() || scale <= 0.0
+            || ((fp4.ptr() as usize | sf.ptr() as usize) & 15) != 0
+        {
+            return Err(invalid("invalid routed FP16 NVFP4 quantization bindings"));
+        }
+        Ok((fp4, sf, scale))
+    }).transpose()?;
+    let outputs = [
+        &residual, &normalized, &packed, &scales,
+        routed.as_ref().map_or(&packed, |(fp4, _, _)| fp4),
+        routed.as_ref().map_or(&scales, |(_, sf, _)| sf),
+    ];
+    let outputs = &outputs[..if routed.is_some() { 6 } else { 4 }];
+    validate_prefill_buffers(&[&addend, &norm_weight], outputs)?;
     if crate::workspace::is_measurement() {
         return Ok(());
     }
@@ -701,10 +716,17 @@ pub fn add_rms_norm_nvfp4_f16(ctx: &CudaContext, args: AddRmsNormNvfp4F16Args<'_
     crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
     #[cfg(apxinf_edge_nvfp4_moe)]
     unsafe {
+        for buffer in [&addend, &norm_weight].into_iter().chain(outputs.iter().copied()) {
+            crate::workspace::retain_buffer(buffer);
+        }
+        let (routed_fp4, routed_sf, routed_scale) = routed.as_ref().map_or(
+            (std::ptr::null_mut(), std::ptr::null_mut(), 0.0),
+            |(fp4, sf, scale)| (fp4.ptr(), sf.ptr(), *scale),
+        );
         status::check(abi::apxinf_add_rms_norm_nvfp4_f16(
             addend.ptr(), residual.ptr(), norm_weight.ptr(), normalized.ptr(),
-            packed.ptr(), scales.ptr(),
-            rows as i32, args.epsilon, args.input_scale, stream,
+            packed.ptr(), scales.ptr(), routed_fp4, routed_sf,
+            rows as i32, args.epsilon, args.input_scale, routed_scale, stream,
         ))
     }
     #[cfg(not(apxinf_edge_nvfp4_moe))]
