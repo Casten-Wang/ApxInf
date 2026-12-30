@@ -46,6 +46,8 @@ using Kernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
     ProblemShape, Mainloop, Epilogue, ReverseCluster2TileScheduler,
     cutlass::fmha::kernel::Sm100FmhaCtxKernelWarpspecialized1QSchedule>;
 using SuffixFmha = cutlass::fmha::device::FMHA<Kernel>;
+  static_assert(sizeof(typename Kernel::SharedStorage) <= 227 * 1024,
+                "suffix FMHA exceeds the per-CTA shared memory budget");
   constexpr int d = APXINF_QWEN35_HEAD_DIM;
   constexpr int qh = APXINF_QWEN35_Q_HEADS;
   constexpr int kvh = APXINF_QWEN35_KV_HEADS;
@@ -138,17 +140,19 @@ extern "C" apxinf_status_t apxinf_qwen35_suffix_fmha_f16(
                                        "suffix FMHA requires the Thor GPU at device 0");
     }
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
-    // Qualified Thor-U Prefill shapes. Other shapes/devices keep their current
-    // pipeline. The flag is read once before capture; no device-side branching.
+    // Overlap the next K load with PV on SM110 without changing the tile or
+    // softmax. Keep the existing opt-out and shape checks specific to Thor-U.
     static const bool deep_enabled = [] {
       const char* value = std::getenv("APXINF_QWEN35_FP16_SUFFIX_KV8");
       return value == nullptr || std::strcmp(value, "0") != 0;
     }();
-    const bool qualified = runtime->compute_major == 10 &&
+    const bool sm110_qualified = runtime->compute_major == 11 &&
+        runtime->compute_minor == 0 && spec->key_tokens >= 256;
+    const bool thor_u_qualified = runtime->compute_major == 10 &&
         runtime->compute_minor == 1 && runtime->multiprocessor_count == 14 &&
         ((spec->query_tokens == 4096 && spec->key_tokens == 20480) ||
          (spec->query_tokens == 16384 && spec->key_tokens == 16384));
-    if (deep_enabled && qualified) {
+    if (sm110_qualified || (deep_enabled && thor_u_qualified)) {
       APXINF_D256_NS::run<cutlass::half_t,
           APXINF_D256_NS::Fp16DeepSuffixMask>(*spec, *bindings);
     } else {
