@@ -4,6 +4,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cfloat>
@@ -942,10 +943,12 @@ apxinf_status_t moe_add_shared(
   });
 }
 
+template <bool WriteHalf, bool WriteFp8>
 __global__ void finish_norm(const __half2* __restrict__ expanded,
     const __half2* __restrict__ shared,const __half* __restrict__ gates,
     __half2* __restrict__ hidden,const __half2* __restrict__ weight,
-    __half2* __restrict__ normalized,float eps) {
+    __half2* __restrict__ normalized,uint8_t* __restrict__ fp8_out,
+    float eps,float inv_scale) {
   __shared__ float partial[33];
   int tid=threadIdx.x,token=blockIdx.x;
   float logit=__half2float(gates[token]);
@@ -992,8 +995,39 @@ __global__ void finish_norm(const __half2* __restrict__ expanded,
     float2 r=__half22float2(residual[j]),w=__half22float2(weight[col]);
     __half2 s=__floats2half2_rn(r.x*partial[32],r.y*partial[32]);
     __half2 g=__floats2half2_rn(1.f+w.x,1.f+w.y);
-    normalized[token*1024+col]=__hmul2_rn(s,g);
+    const int idx=token*1024+col;
+    const __half2 norm=__hmul2_rn(s,g);
+    if constexpr (WriteHalf) normalized[idx]=norm;
+    if constexpr (WriteFp8) {
+      // Quantize the rounded FP16 value, just as the standalone quantizer does.
+      const float2 nf=__half22float2(norm);
+      const uint8_t q0=__nv_cvt_float_to_fp8(nf.x*inv_scale,__NV_SATFINITE,__NV_E4M3);
+      const uint8_t q1=__nv_cvt_float_to_fp8(nf.y*inv_scale,__NV_SATFINITE,__NV_E4M3);
+      reinterpret_cast<uint16_t*>(fp8_out)[idx]=uint16_t(q0)|(uint16_t(q1)<<8);
+    }
   }
+}
+
+template <bool WriteHalf, bool WriteFp8>
+static void launch_finish_norm(apxinf_runtime_t runtime,
+    const apxinf_moe_combine_spec_t* spec, const apxinf_moe_add_shared_bindings_t* b,
+    const void* weight, void* normalized, void* fp8_out, float epsilon, float inv_scale) {
+    if (!runtime || !spec || !b || !weight || (WriteHalf && !normalized) ||
+        (WriteFp8 && (!fp8_out || !(inv_scale > 0.f) || !std::isfinite(inv_scale))))
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm binding");
+    validate_combine_spec(*spec);
+    if (spec->dtype != APXINF_DTYPE_F16 || spec->hidden != 2048 ||
+        spec->top_k != 8 || spec->tokens > INT_MAX / 8192 ||
+        !b->routed_output || !b->shared_output || !b->shared_gate_logits || !b->output)
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm binding");
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    finish_norm<WriteHalf, WriteFp8><<<spec->tokens, 512, 0, reinterpret_cast<cudaStream_t>(b->stream)>>>(
+        static_cast<const __half2*>(b->routed_output),
+        static_cast<const __half2*>(b->shared_output),
+        static_cast<const __half*>(b->shared_gate_logits),
+        static_cast<__half2*>(b->output), static_cast<const __half2*>(weight),
+        static_cast<__half2*>(normalized), static_cast<uint8_t*>(fp8_out), epsilon, inv_scale);
+    apxinf::framework::check_cuda(cudaGetLastError());
 }
 
 extern "C" apxinf_status_t apxinf_moe_finish_norm_f16(
@@ -1001,21 +1035,20 @@ extern "C" apxinf_status_t apxinf_moe_finish_norm_f16(
     const apxinf_moe_add_shared_bindings_t* b, const void* weight,
     void* normalized, float epsilon) {
   return apxinf::framework::abi_boundary([&] {
-    if (!runtime || !spec || !b || !weight || !normalized)
-      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "null MoE RMSNorm binding");
-    validate_combine_spec(*spec);
-    if (spec->dtype != APXINF_DTYPE_F16 || spec->hidden != 2048 ||
-        spec->top_k != 8 || spec->tokens > INT_MAX / 8192 ||
-        !b->routed_output || !b->shared_output || !b->shared_gate_logits || !b->output)
-      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid MoE RMSNorm binding");
-    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
-    finish_norm<<<spec->tokens, 512, 0, reinterpret_cast<cudaStream_t>(b->stream)>>>(
-        static_cast<const __half2*>(b->routed_output),
-        static_cast<const __half2*>(b->shared_output),
-        static_cast<const __half*>(b->shared_gate_logits),
-        static_cast<__half2*>(b->output), static_cast<const __half2*>(weight),
-        static_cast<__half2*>(normalized), epsilon);
-    apxinf::framework::check_cuda(cudaGetLastError());
+    launch_finish_norm<true, false>(runtime, spec, b, weight, normalized, nullptr, epsilon, 0.f);
+  });
+}
+
+extern "C" apxinf_status_t apxinf_moe_finish_norm_fp8_f16(
+    apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
+    const apxinf_moe_add_shared_bindings_t* b, const void* weight,
+    void* normalized, void* fp8_out, float epsilon, float inv_scale) {
+  return apxinf::framework::abi_boundary([&] {
+    if (normalized) {
+      launch_finish_norm<true, true>(runtime, spec, b, weight, normalized, fp8_out, epsilon, inv_scale);
+    } else {
+      launch_finish_norm<false, true>(runtime, spec, b, weight, nullptr, fp8_out, epsilon, inv_scale);
+    }
   });
 }
 

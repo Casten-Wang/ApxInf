@@ -164,21 +164,28 @@ pub fn fused_routed_moe_concurrent_routed(ctx:&CudaContext,args:EdgeNvfp4MoeArgs
 }
 
 /// Update the FP16 residual and normalize its rounded value for the next mixer.
+/// With `fp8_target = (output, input_scale, write_half)`, return `true` only
+/// if the fused kernel populated `output`. The FP16 norm is written unless
+/// the FP8 kernel ran with `write_half` set to `false`.
 pub fn routed_moe_finish_norm(
     ctx: &CudaContext,
     args: RoutedMoeAddSharedArgs<'_>,
     weight: &apxinf_core::Tensor,
-    normalized: &apxinf_core::Tensor,
+    normalized: &Tensor,
     epsilon: f32,
-) -> Result<()> {
+    fp8_target: Option<(&Tensor, f32, bool)>,
+) -> Result<bool> {
     use crate::ffi::abi::{moe as abi, status};
     use crate::ops::gemm::contracts::tensor_storage;
-    use apxinf_core::DType;
-
+    let outputs = [
+        &*args.output,
+        normalized,
+        fp8_target.map_or(normalized, |(fp8, _, _)| fp8),
+    ];
     super::cuda_contracts::validate_aliases(
         ctx,
         &[args.routed_output, args.shared_output, args.shared_gate_logits, weight],
-        &[&*args.output, normalized],
+        &outputs[..2 + usize::from(fp8_target.is_some())],
     )?;
     let hidden = args.output.clone();
     let args = super::cuda_contracts::normalize_reduce_shared_residual(ctx, args)?;
@@ -188,19 +195,44 @@ pub fn routed_moe_finish_norm(
     let b = &args.bindings;
     let addresses = b.routed_output as usize | b.shared_output as usize
         | b.output as usize | w.ptr() as usize | y.ptr() as usize;
-    if ctx.caps().sm != 110 || rows < 4096 || rows > i32::MAX as usize / 8192
-        || epsilon != 1.0e-6 || addresses & 15 != 0
-    {
+    let fp8 = fp8_target
+        .map(|(out, scale, write_half)| {
+            let out = tensor_storage(ctx, out, DType::F8E4M3, &[rows, 2048])?;
+            let inv = 1.0 / scale;
+            Ok::<_, apxinf_core::Error>((out, scale, inv, write_half))
+        })
+        .transpose()?;
+    let use_finish_norm = ctx.caps().sm == 110
+        && (4096..=i32::MAX as usize / 8192).contains(&rows)
+        && epsilon == 1.0e-6
+        && addresses & 15 == 0;
+    let use_fp8 = fp8.as_ref().is_some_and(|(out, scale, inv, _)| {
+        *scale > 0.0 && scale.is_finite() && *inv > 0.0 && inv.is_finite()
+            && (out.ptr() as usize | b.shared_gate_logits as usize) & 15 == 0
+    });
+    if !use_finish_norm || (fp8.is_some() && !use_fp8) {
         launch::reduce_shared_residual(ctx, args)?;
-        return crate::ops::mlp::rms_norm(ctx, &hidden, weight, normalized, epsilon);
+        crate::ops::mlp::rms_norm(ctx, &hidden, weight, normalized, epsilon)?;
+        return Ok(false);
     }
     crate::workspace::validate_capture_target(ctx.device_id(), b.stream as usize)?;
     for buffer in args.storage.iter().chain([&w, &y]) {
         crate::workspace::retain_buffer(buffer);
     }
+    if let Some((out, _, inv, write_half)) = fp8 {
+        crate::workspace::retain_buffer(&out);
+        let half_out = if write_half { y.ptr() } else { std::ptr::null_mut() };
+        unsafe {
+            status::check(abi::apxinf_moe_finish_norm_fp8_f16(
+                ctx.runtime(), &args.spec, b, w.ptr(), half_out, out.ptr(), epsilon, inv,
+            ))?;
+        }
+        return Ok(true);
+    }
     unsafe {
         status::check(abi::apxinf_moe_finish_norm_f16(
             ctx.runtime(), &args.spec, b, w.ptr(), y.ptr(), epsilon,
-        ))
+        ))?;
     }
+    Ok(false)
 }

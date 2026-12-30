@@ -513,6 +513,10 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
         }))
     }
 
+    fn accepts_prequantized_prefill(&self) -> bool {
+        self.storage == DType::F16
+    }
+
     fn run(
         &mut self,
         ctx: &CudaContext,
@@ -521,6 +525,14 @@ impl FullAttentionBackend for Qwen35Fp8AttentionBackend {
     ) -> Result<()> {
         let storage = request.normalized_hidden.dtype();
         let tokens = validate_request(ctx, self.hidden_size, &request, cache)?;
+        if request.prequantized_fp8_input.is_some()
+            && (request.phase != DecoderPhase::Prefill
+                || tokens < 4096
+                || storage != DType::F16
+                || request.captured_projections)
+        {
+            return Err(invalid("invalid prequantized attention projection bindings"));
+        }
         if request.captured_projections
             && (request.phase != DecoderPhase::Decode || tokens != 1
                 || storage != DType::F16 || cache.dtype != Qwen35KvCacheDType::Fp16
@@ -1201,18 +1213,25 @@ fn project_attention_qkv(
     image_prefill: bool,
 ) -> Result<()> {
     let storage = request.normalized_hidden.dtype();
-    quantize_static_fp8(
-        ctx,
-        request.normalized_hidden,
-        &scratch.fp8_projection_input,
-        request.weights.q_proj.input_scale,
-    )?;
-    if uses_triple_projection(
+    let triple = uses_triple_projection(
         storage,
         tokens,
         request.persistent_projection_bindings,
         image_prefill,
-    ) {
+    );
+    let fp8_input = match request.prequantized_fp8_input {
+        Some(input) if !triple => input,
+        _ => {
+            quantize_static_fp8(
+                ctx,
+                request.normalized_hidden,
+                &scratch.fp8_projection_input,
+                request.weights.q_proj.input_scale,
+            )?;
+            &scratch.fp8_projection_input
+        }
+    };
+    if triple {
         ops::mlp::scaled_gemv_triple(
             ctx,
             [
@@ -1241,7 +1260,7 @@ fn project_attention_qkv(
             project_static_fp8_prequantized(
                 ctx,
                 linear,
-                &scratch.fp8_projection_input,
+                fp8_input,
                 output,
                 tokens,
                 request.scalar_projection_order,
