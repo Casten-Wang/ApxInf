@@ -2,6 +2,32 @@ use std::ffi::c_void;
 
 use super::types::CudaStream;
 
+// Edge NVFP4 builds always include the Thor CUTLASS FP16 translation unit.
+#[cfg(apxinf_edge_nvfp4_moe)]
+unsafe extern "C" {
+    pub(crate) fn apxinf_add_rms_norm_nvfp4_f16(
+        addend: *const c_void,
+        residual: *mut c_void,
+        norm_weight: *const c_void,
+        normalized: *mut c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        rows: i32,
+        epsilon: f32,
+        input_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+    pub(crate) fn apxinf_swiglu_split_nvfp4_prefill_f16(
+        gate: *const c_void,
+        up: *const c_void,
+        packed: *mut c_void,
+        scales: *mut c_void,
+        rows: i32,
+        input_scale: f32,
+        stream: CudaStream,
+    ) -> i32;
+}
+
 unsafe extern "C" {
     pub(crate) fn apxinf_swiglu_nvfp4_decode_f16(
         gate: *const c_void,

@@ -414,7 +414,7 @@ impl BaseMoeScratch {
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
     ) -> Result<()> {
-        self.run_impl(ctx, weights, input, None, None)
+        self.run_impl(ctx, weights, input, None, None, false)
     }
 
     /// Add the rounded MoE result into a caller-owned residual.
@@ -436,33 +436,81 @@ impl BaseMoeScratch {
                 "MoE residual",
             )?;
             let mut residual = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
-            self.run_impl(ctx, weights, input, Some(&mut residual), None)
+            self.run_impl(ctx, weights, input, Some(&mut residual), None, false)
         } else {
             self.run(ctx, weights, input)?;
             ops::add_into(ctx, &self.output, residual)
         }
     }
 
-    /// The normalized input is dead after the shared gate projection. Reuse
-    /// its storage for the next layer only after this MoE consumes it.
+    /// Update the mixer residual and return whether the shared gate GEMM's
+    /// NVFP4 input has also been produced on the current stream.
+    pub(super) fn prefill_mixer_residual(
+        &self,
+        ctx: &CudaContext,
+        weights: &DeviceNvfp4Moe,
+        addend: &Tensor,
+        residual: &Tensor,
+        norm_weight: &Tensor,
+        normalized: &Tensor,
+        epsilon: f32,
+    ) -> Result<bool> {
+        if self.tokens > 4 && self.hidden == 2048 && self.intermediate == 512
+            && self.output.dtype() == DType::F16
+            && weights.activation == Qwen35MoeActivation::Nvfp4
+            && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
+            && ops::mlp::nvfp4_moe_prefill_f16_available(ctx)
+        {
+            let packed = self.act_packed.as_ref()
+                .ok_or_else(|| invalid("shared NVFP4 activation scratch is unavailable"))?;
+            let packed = view(packed, vec![self.tokens, self.hidden / 2], DType::E2M1Pair)?;
+            let scales = self.act_scales.as_ref()
+                .ok_or_else(|| invalid("shared NVFP4 activation scales are unavailable"))?;
+            ops::mlp::add_rms_norm_nvfp4_f16(
+                ctx,
+                ops::mlp::AddRmsNormNvfp4F16Args {
+                    addend,
+                    residual,
+                    norm_weight,
+                    normalized,
+                    packed: &packed,
+                    scales,
+                    epsilon,
+                    input_scale: weights.shared_gate.input_scale,
+                },
+            )?;
+            return Ok(true);
+        }
+        ops::mlp::add_rms_norm_prefill(ctx, addend, residual, norm_weight, normalized, epsilon)?;
+        Ok(false)
+    }
+
+    /// Reuse the normalized input storage for the next layer only after
+    /// this MoE has consumed it.
     pub(super) fn prefill_residual_norm(
         &mut self,
         ctx: &CudaContext,
         weights: &DeviceNvfp4Moe,
         normalized: &Tensor,
         residual: &Tensor,
-        next_weight: &Tensor,
-        epsilon: f32,
+        next_norm: Option<(&Tensor, f32)>,
+        shared_input_prepared: bool,
     ) -> Result<()> {
         if self.tokens > 4 && self.output.dtype() == DType::F16
             && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(_))
         {
             validate_tensor(residual, ctx, DType::F16, &[self.tokens, self.hidden], "MoE residual")?;
             let mut hidden = view(residual, vec![self.tokens, self.hidden], DType::F16)?;
-            self.run_impl(ctx, weights, normalized, Some(&mut hidden), Some((next_weight, epsilon)))
+            self.run_impl(
+                ctx, weights, normalized, Some(&mut hidden), next_norm, shared_input_prepared,
+            )
         } else {
+            debug_assert!(!shared_input_prepared);
             self.run_add_residual(ctx, weights, normalized, residual)?;
-            ops::mlp::rms_norm(ctx, residual, next_weight, normalized, epsilon)
+            if let Some((next_weight, epsilon)) = next_norm {
+                ops::mlp::rms_norm(ctx, residual, next_weight, normalized, epsilon)?;
+            }
+            Ok(())
         }
     }
 
@@ -473,6 +521,7 @@ impl BaseMoeScratch {
         input: &Tensor,
         mut residual: Option<&mut Tensor>,
         next_norm: Option<(&Tensor, f32)>,
+        shared_input_prepared: bool,
     ) -> Result<()> {
         let storage = self.output.dtype();
         self.validate(ctx, weights, input)?;
@@ -600,7 +649,7 @@ impl BaseMoeScratch {
                     output: &mut routed_output,
                 },
             )?;
-            self.run_shared_nvfp4(ctx, weights, input)?;
+            self.run_shared_nvfp4(ctx, weights, input, shared_input_prepared)?;
             // Prepare and capture must omit the same standalone gate GEMM.
             if fuse_gate {
                 let add_residual = residual.is_some();
@@ -614,6 +663,8 @@ impl BaseMoeScratch {
                     add_residual,
                 );
             }
+            // Keep the cuBLAS gate reduction order: a fused FP32 dot
+            // changed the long-prefill result during verification.
             project_bf16_gate(
                 ctx,
                 input,
@@ -1145,7 +1196,7 @@ impl BaseMoeScratch {
                 Ok(())
             },
             |state| {
-                state.run_shared_nvfp4(ctx, weights, input)?;
+                state.run_shared_nvfp4(ctx, weights, input, false)?;
                 if fuse_gate {
                     return Ok(());
                 }
@@ -1197,6 +1248,7 @@ impl BaseMoeScratch {
         ctx: &CudaContext,
         weights: &DeviceNvfp4Moe,
         input: &Tensor,
+        shared_gate_prepared: bool,
     ) -> Result<()> {
         let storage = self.output.dtype();
         let expert_fused = self
@@ -1252,17 +1304,19 @@ impl BaseMoeScratch {
             .map_err(Error::Cuda)?
             .as_tensor(Shape::new(vec![self.tokens, self.intermediate]), storage)
             .map_err(Error::Cuda)?;
-        ops::block_quantize(
-            ctx,
-            ops::BlockQuantizationArgs::activation(
-                input,
-                &packed,
-                &scales,
-                weights.shared_gate.input_scale,
-                NVFP4_BLOCK_SIZE,
-                ops::ScaleLayout::GemmAtom,
-            ),
-        )?;
+        if !shared_gate_prepared {
+            ops::block_quantize(
+                ctx,
+                ops::BlockQuantizationArgs::activation(
+                    input,
+                    &packed,
+                    scales,
+                    weights.shared_gate.input_scale,
+                    NVFP4_BLOCK_SIZE,
+                    ops::ScaleLayout::GemmAtom,
+                ),
+            )?;
+        }
         let gate_weight_scales = weights
             .shared_gate
             .gemm_block_scales
@@ -1321,12 +1375,17 @@ impl BaseMoeScratch {
             vec![self.tokens, self.intermediate / 2],
             DType::E2M1Pair,
         )?;
-        // One block can own the complete single-row scale atom padding.
-        // Larger rows and BF16 retain the existing split producer.
+        // Preserve decode and verify. Prepared gate input is only passed by
+        // the width-512 FP16 prefill dispatch that also supports this fusion.
         if self.tokens == 1 && storage == DType::F16
             && self.intermediate <= 512 && self.intermediate % 16 == 0
         {
             ops::swiglu_split_nvfp4_decode(
+                ctx, &gate_output, &up_output, &inter_packed, inter_scales,
+                weights.shared_down.input_scale,
+            )?;
+        } else if shared_gate_prepared {
+            ops::mlp::swiglu_split_nvfp4_prefill_f16(
                 ctx, &gate_output, &up_output, &inter_packed, inter_scales,
                 weights.shared_down.input_scale,
             )?;

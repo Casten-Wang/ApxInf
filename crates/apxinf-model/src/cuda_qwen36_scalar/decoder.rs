@@ -1858,9 +1858,10 @@ impl Qwen35Decoder {
                         }
                         trace_hash("gdn_norm", layer.index, &scratch.normalized);
                         trace_hash("gdn_mix", layer.index, scratch.gdn.output());
-                        if fuse_prefill_residual {
-                            ops::mlp::add_rms_norm_prefill(
+                        let shared_prepared = if fuse_prefill_residual {
+                            scratch.moe.prefill_mixer_residual(
                                 ctx,
+                                &resident.moe,
                                 scratch.gdn.output(),
                                 &scratch.hidden,
                                 &resident.post_attention_layernorm,
@@ -1869,19 +1870,19 @@ impl Qwen35Decoder {
                             )
                             .map_err(|error| {
                                 layer_error(layer.index, "GDN residual RMSNorm", error)
-                            })?;
+                            })?
                         } else {
                             ops::add_into(ctx, scratch.gdn.output(), &scratch.hidden)
                                 .map_err(|error| layer_error(layer.index, "GDN residual", error))?;
-                        }
+                            false
+                        };
                         trace_hash("gdn_res", layer.index, &scratch.hidden);
-                        let moe = if let Some(weight) = next_norm {
+                        let moe = if fuse_prefill_residual {
                             scratch.moe.prefill_residual_norm(
                                 ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
-                                weight, self.rms_norm_eps,
+                                next_norm.map(|weight| (weight, self.rms_norm_eps)),
+                                shared_prepared,
                             )
-                        } else if fuse_prefill_residual {
-                            run_moe_from_normalized(ctx, resident, scratch)
                         } else {
                             run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         };
@@ -1922,9 +1923,10 @@ impl Qwen35Decoder {
                             &mut attention_caches[attention_index],
                         )
                         .map_err(|error| layer_error(layer.index, "attention", error))?;
-                    if fuse_prefill_residual {
-                        ops::mlp::add_rms_norm_prefill(
+                    let shared_prepared = if fuse_prefill_residual {
+                        scratch.moe.prefill_mixer_residual(
                             ctx,
+                            &resident.moe,
                             &scratch.mixer_output,
                             &scratch.hidden,
                             &resident.post_attention_layernorm,
@@ -1933,24 +1935,26 @@ impl Qwen35Decoder {
                         )
                         .map_err(|error| {
                             layer_error(layer.index, "attention residual RMSNorm", error)
-                        })?;
-                    } else if !allow_span {
-                        ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden).map_err(
-                            |error| layer_error(layer.index, "attention residual", error),
-                        )?;
-                    }
+                        })?
+                    } else {
+                        if !allow_span {
+                            ops::add_into(ctx, &scratch.mixer_output, &scratch.hidden).map_err(
+                                |error| layer_error(layer.index, "attention residual", error),
+                            )?;
+                        }
+                        false
+                    };
                     if let Some(phases) = decode_phases.filter(|_| graph_attention_moe) {
                         let count = phases[layer_offset].replay_decode(allow_span)
                             .map_err(|error| layer_error(layer.index, "attention MoE graph replay", error))?;
                         replayed_until = layer_offset + count;
                     } else {
-                        let moe = if let Some(weight) = next_norm {
+                        let moe = if fuse_prefill_residual {
                             scratch.moe.prefill_residual_norm(
                                 ctx, &resident.moe, &scratch.normalized, &scratch.hidden,
-                                weight, self.rms_norm_eps,
+                                next_norm.map(|weight| (weight, self.rms_norm_eps)),
+                                shared_prepared,
                             )
-                        } else if fuse_prefill_residual {
-                            run_moe_from_normalized(ctx, resident, scratch)
                         } else {
                             run_decode_moe_tail(ctx, resident, scratch, self.rms_norm_eps)
                         };

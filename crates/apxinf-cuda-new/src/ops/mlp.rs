@@ -624,6 +624,130 @@ pub(crate) fn storage_dtype(tensor: &Tensor) -> Result<DType> {
     }
 }
 
+/// Whether the Thor FP16 prefill kernels are available in this build and context.
+pub fn nvfp4_moe_prefill_f16_available(ctx: &CudaContext) -> bool {
+    cfg!(apxinf_edge_nvfp4_moe) && matches!(ctx.caps().sm, 101 | 110)
+}
+
+pub struct AddRmsNormNvfp4F16Args<'a> {
+    pub addend: &'a Tensor,
+    pub residual: &'a Tensor,
+    pub norm_weight: &'a Tensor,
+    pub normalized: &'a Tensor,
+    pub packed: &'a Tensor,
+    pub scales: &'a Tensor,
+    pub epsilon: f32,
+    pub input_scale: f32,
+}
+
+fn validate_nvfp4_prefill(
+    ctx: &CudaContext,
+    dims: &[usize],
+    width: usize,
+    input_scale: f32,
+) -> Result<usize> {
+    if !nvfp4_moe_prefill_f16_available(ctx) {
+        return Err(invalid("FP16 NVFP4 prefill fusion requires Thor Edge support"));
+    }
+    let max_rows = (i32::MAX as usize / (width / 16)) & !127;
+    match dims {
+        &[rows, cols] if cols == width && rows > 4 && rows <= max_rows
+            && input_scale.is_finite() && input_scale > 0.0 => Ok(rows),
+        _ => Err(invalid("FP16 NVFP4 prefill shape/scale mismatch")),
+    }
+}
+
+fn validate_prefill_buffers(
+    inputs: &[&crate::CudaBuffer],
+    outputs: &[&crate::CudaBuffer],
+) -> Result<()> {
+    for (index, output) in outputs.iter().enumerate() {
+        let dst = output.ptr() as usize;
+        let end = dst.saturating_add(output.len());
+        for source in inputs.iter().chain(&outputs[..index]) {
+            let src = source.ptr() as usize;
+            if dst < src.saturating_add(source.len()) && src < end {
+                return Err(invalid("FP16 NVFP4 prefill output bindings must not overlap"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Update the residual and materialize both its FP16 norm and NVFP4 operand.
+pub fn add_rms_norm_nvfp4_f16(ctx: &CudaContext, args: AddRmsNormNvfp4F16Args<'_>) -> Result<()> {
+    let dims = args.addend.shape().dims();
+    let rows = validate_nvfp4_prefill(ctx, dims, 2048, args.input_scale)?;
+    let addend = tensor_storage(ctx, args.addend, DType::F16, dims)?;
+    let residual = tensor_storage(ctx, args.residual, DType::F16, dims)?;
+    let norm_weight = tensor_storage(ctx, args.norm_weight, DType::F16, &[2048])?;
+    let normalized = tensor_storage(ctx, args.normalized, DType::F16, dims)?;
+    let packed = tensor_storage(ctx, args.packed, DType::E2M1Pair, &[rows, 1024])?;
+    let scales = tensor_storage(ctx, args.scales, DType::F8E4M3, args.scales.shape().dims())?;
+    if scales.len() < crate::ops::block_scale_buffer_bytes(rows, 2048, 16)?
+        || [&addend, &residual, &norm_weight, &normalized, &packed]
+            .iter().any(|b| (b.ptr() as usize) % 16 != 0)
+    {
+        return Err(invalid("FP16 MoE prefill storage/alignment mismatch"));
+    }
+    validate_prefill_buffers(
+        &[&addend, &norm_weight],
+        &[&residual, &normalized, &packed, &scales],
+    )?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let stream = ctx.stream().handle();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
+    #[cfg(apxinf_edge_nvfp4_moe)]
+    unsafe {
+        status::check(abi::apxinf_add_rms_norm_nvfp4_f16(
+            addend.ptr(), residual.ptr(), norm_weight.ptr(), normalized.ptr(),
+            packed.ptr(), scales.ptr(),
+            rows as i32, args.epsilon, args.input_scale, stream,
+        ))
+    }
+    #[cfg(not(apxinf_edge_nvfp4_moe))]
+    unreachable!("availability checked by validate_nvfp4_prefill")
+}
+
+/// Fuse split-input FP16 SwiGLU and width-512 GemmAtom NVFP4 quantization.
+/// Keep both FP16 rounding steps and zero any padded scale rows.
+pub fn swiglu_split_nvfp4_prefill_f16(
+    ctx: &CudaContext,
+    gate: &Tensor,
+    up: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    input_scale: f32,
+) -> Result<()> {
+    let dims = gate.shape().dims();
+    let rows = validate_nvfp4_prefill(ctx, dims, 512, input_scale)?;
+    let gate = tensor_storage(ctx, gate, DType::F16, dims)?;
+    let up = tensor_storage(ctx, up, DType::F16, dims)?;
+    let packed = tensor_storage(ctx, packed, DType::E2M1Pair, &[rows, 256])?;
+    let scales = tensor_storage(ctx, scales, DType::F8E4M3, scales.shape().dims())?;
+    if scales.len() < crate::ops::block_scale_buffer_bytes(rows, 512, 16)?
+        || [&gate, &up, &packed].iter().any(|b| (b.ptr() as usize) % 16 != 0)
+    {
+        return Err(invalid("FP16 SwiGLU prefill storage/alignment mismatch"));
+    }
+    validate_prefill_buffers(&[&gate, &up], &[&packed, &scales])?;
+    if crate::workspace::is_measurement() {
+        return Ok(());
+    }
+    let stream = ctx.stream().handle();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
+    #[cfg(apxinf_edge_nvfp4_moe)]
+    unsafe {
+        status::check(abi::apxinf_swiglu_split_nvfp4_prefill_f16(
+            gate.ptr(), up.ptr(), packed.ptr(), scales.ptr(), rows as i32, input_scale, stream,
+        ))
+    }
+    #[cfg(not(apxinf_edge_nvfp4_moe))]
+    unreachable!("availability checked by validate_nvfp4_prefill")
+}
+
 /// Quantize one split FP16 SwiGLU row, including all GemmAtom scale padding.
 /// Both SiLU and product round through FP16 exactly as `swiglu_split` does.
 pub fn swiglu_split_nvfp4_decode(
