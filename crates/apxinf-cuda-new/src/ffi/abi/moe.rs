@@ -204,6 +204,17 @@ unsafe extern "C" {
         spec: *const CombineSpec,
         bindings: *const AddSharedBindings,
     ) -> i32;
+    pub(crate) fn apxinf_moe_add_shared_gate_f16(
+        runtime: Runtime,
+        input: *const c_void,
+        gate_weight: *const c_void,
+        routed: *const c_void,
+        shared: *const c_void,
+        output: *mut c_void,
+        add_residual: u32,
+        stream: CudaStream,
+    ) -> i32;
+
     pub(crate) fn apxinf_moe_finish_norm_f16(
         runtime: Runtime,
         spec: *const CombineSpec,

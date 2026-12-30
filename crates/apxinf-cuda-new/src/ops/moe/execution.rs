@@ -1,4 +1,4 @@
-use apxinf_core::Result;
+use apxinf_core::{DType, Result, Tensor};
 
 use super::cuda_contracts::{
     edge_bf16_decode_workspace_size as bf16_workspace_size,
@@ -30,6 +30,50 @@ pub fn routed_moe_combine(ctx: &CudaContext, args: RoutedMoeCombineArgs<'_>) -> 
 /// Add the sigmoid-gated shared expert to a token-major routed contribution.
 pub fn routed_moe_add_shared(ctx: &CudaContext, args: RoutedMoeAddSharedArgs<'_>) -> Result<()> {
     launch::add_shared(ctx, normalize_add_shared(ctx, args)?)
+}
+
+/// Project a single FP16 shared-expert gate (FP32 accumulation, FP16 logit),
+/// apply sigmoid, and combine the experts. Optionally accumulate the rounded
+/// result into the residual already in `output`.
+pub fn routed_moe_add_shared_gate_f16(
+    ctx: &CudaContext,
+    input: &Tensor,
+    gate_weight: &Tensor,
+    routed: &Tensor,
+    shared: &Tensor,
+    output: &mut Tensor,
+    add_residual: bool,
+) -> Result<()> {
+    use super::cuda_contracts::validate_aliases;
+    use crate::ffi::abi::{moe as abi, status};
+    use crate::ops::gemm::contracts::tensor_storage;
+
+    validate_aliases(ctx, &[input, gate_weight, routed, shared], &[output])?;
+    let row = &[1, 2048];
+    let [input, gate_weight, routed, shared, output] = [
+        tensor_storage(ctx, input, DType::F16, row)?,
+        tensor_storage(ctx, gate_weight, DType::F16, &[2048, 1])?,
+        tensor_storage(ctx, routed, DType::F16, row)?,
+        tensor_storage(ctx, shared, DType::F16, row)?,
+        tensor_storage(ctx, output, DType::F16, row)?,
+    ];
+    let stream = ctx.stream().handle();
+    crate::workspace::validate_capture_target(ctx.device_id(), stream as usize)?;
+    for buffer in [&input, &gate_weight, &routed, &shared, &output] {
+        crate::workspace::retain_buffer(buffer);
+    }
+    unsafe {
+        status::check(abi::apxinf_moe_add_shared_gate_f16(
+            ctx.runtime(),
+            input.ptr(),
+            gate_weight.ptr(),
+            routed.ptr(),
+            shared.ptr(),
+            output.ptr(),
+            u32::from(add_residual),
+            stream,
+        ))
+    }
 }
 
 /// Round the combined routed/shared output, then add it into the residual output.

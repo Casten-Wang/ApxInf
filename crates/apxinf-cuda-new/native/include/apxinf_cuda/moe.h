@@ -27,6 +27,12 @@ apxinf_status_t apxinf_moe_add_shared_residual(
     apxinf_runtime_t runtime, const apxinf_moe_combine_spec_t* spec,
     const apxinf_moe_add_shared_bindings_t* bindings);
 
+/* All five buffers are 16-byte aligned and hold 2048 FP16 elements. */
+apxinf_status_t apxinf_moe_add_shared_gate_f16(
+    apxinf_runtime_t runtime, const void* input, const void* gate_weight,
+    const void* routed, const void* shared, void* output, uint32_t add_residual,
+    apxinf_cuda_stream_t stream);
+
 apxinf_status_t apxinf_moe_nvfp4_experts(
     apxinf_runtime_t runtime, const apxinf_moe_nvfp4_experts_spec_t* spec,
     const apxinf_moe_nvfp4_experts_bindings_t* bindings);

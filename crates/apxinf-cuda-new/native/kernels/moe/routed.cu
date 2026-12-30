@@ -517,19 +517,59 @@ __global__ void add_shared_kernel(
   }
 }
 
+template <bool ProjectGate, bool AddResidual>
 __global__ void add_shared_residual_vector_kernel(const __half* __restrict__ routed,
-const __half* __restrict__ shared,const __half* __restrict__ gates,__half* __restrict__ output){
- const int token=blockIdx.x;const int idx=token*256+threadIdx.x;
- const float logit=__half2float(gates[token]);
- const float gate=logit>=0.0f?1.0f/(1.0f+expf(-logit)):expf(logit)/(1.0f+expf(logit));
+    const __half* __restrict__ shared, const __half* __restrict__ gate_data,
+    __half* __restrict__ output, const __half* __restrict__ input) {
+ const int token = blockIdx.x;
+ const size_t idx = static_cast<size_t>(token) * kThreads + threadIdx.x;
+ float gate;
+ if constexpr (ProjectGate) {
+   __shared__ float partials[kWarpsPerBlock];
+   __shared__ float block_gate;
+   const uint4 x = reinterpret_cast<const uint4*>(input)[idx];
+   const uint4 w = reinterpret_cast<const uint4*>(gate_data)[threadIdx.x];
+   const auto* xp = reinterpret_cast<const __half*>(&x);
+   const auto* wp = reinterpret_cast<const __half*>(&w);
+   float dot = 0.0f;
+#pragma unroll
+   for (int i = 0; i < 8; ++i) {
+     dot = fmaf(__half2float(xp[i]), __half2float(wp[i]), dot);
+   }
+   dot = warp_sum(dot);
+   const int lane = threadIdx.x % kWarpSize;
+   const int warp = threadIdx.x / kWarpSize;
+   if (lane == 0) partials[warp] = dot;
+   __syncthreads();
+   if (warp == 0) {
+     dot = warp_sum(lane < kWarpsPerBlock ? partials[lane] : 0.0f);
+     if (lane == 0) {
+       // Preserve the standalone projection's FP16 logit before sigmoid.
+       const float logit = __half2float(__float2half_rn(dot));
+       const float e = expf(-fabsf(logit));
+       block_gate = (logit >= 0.0f ? 1.0f : e) / (1.0f + e);
+     }
+   }
+   __syncthreads();
+   gate = block_gate;
+ } else {
+   const float logit = __half2float(gate_data[token]);
+   gate = logit >= 0.0f ? 1.0f / (1.0f + expf(-logit))
+                        : expf(logit) / (1.0f + expf(logit));
+ }
  uint4 r=reinterpret_cast<const uint4*>(routed)[idx];
  uint4 sh=reinterpret_cast<const uint4*>(shared)[idx];
- uint4 out=reinterpret_cast<uint4*>(output)[idx];
+ uint4 out;
+ if constexpr (AddResidual) out = reinterpret_cast<const uint4*>(output)[idx];
  const __half*rp=reinterpret_cast<const __half*>(&r);const __half*sp=reinterpret_cast<const __half*>(&sh);__half*op=reinterpret_cast<__half*>(&out);
  #pragma unroll
  for(int i=0;i<8;i++){
  const __half rounded=__float2half_rn(__half2float(rp[i])+gate*__half2float(sp[i]));
- op[i]=__float2half_rn(__half2float(op[i])+__half2float(rounded));
+ if constexpr (AddResidual) {
+   op[i] = __float2half_rn(__half2float(op[i]) + __half2float(rounded));
+ } else {
+   op[i] = rounded;
+ }
  }
  reinterpret_cast<uint4*>(output)[idx]=out;
 }
@@ -688,12 +728,12 @@ cudaError_t launch_add_shared_residual(
         reinterpret_cast<uintptr_t>(bindings.shared_output) |
         reinterpret_cast<uintptr_t>(bindings.output);
     if (spec.hidden == 2048 && (pointers & 15u) == 0) {
-      add_shared_residual_vector_kernel<<<static_cast<int>(spec.tokens), 256, 0,
+      add_shared_residual_vector_kernel<false, true><<<static_cast<int>(spec.tokens), kThreads, 0,
           static_cast<cudaStream_t>(bindings.stream)>>>(
           static_cast<const __half*>(bindings.routed_output),
           static_cast<const __half*>(bindings.shared_output),
           static_cast<const __half*>(bindings.shared_gate_logits),
-          static_cast<__half*>(bindings.output));
+          static_cast<__half*>(bindings.output), nullptr);
       return cudaGetLastError();
     }
   }
@@ -1046,6 +1086,34 @@ apxinf_status_t moe_add_shared_residual(
       status = launch_add_shared_residual<__half>(*spec, *bindings);
     }
     apxinf::framework::check_cuda(status);
+  });
+}
+
+extern "C" apxinf_status_t apxinf_moe_add_shared_gate_f16(
+    apxinf_runtime_t runtime, const void* input, const void* gate_weight,
+    const void* routed, const void* shared, void* output, uint32_t add_residual,
+    apxinf_cuda_stream_t stream) {
+  return apxinf::framework::abi_boundary([&] {
+    const auto aligned = [](const void* p) {
+      return p && (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+    };
+    if (!runtime || !aligned(input) || !aligned(gate_weight) ||
+        !aligned(routed) || !aligned(shared) || !aligned(output) || add_residual > 1) {
+      throw Failure(APXINF_STATUS_INVALID_ARGUMENT, "invalid M1 FP16 MoE gate binding");
+    }
+    apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
+    const auto* r = static_cast<const __half*>(routed);
+    const auto* sh = static_cast<const __half*>(shared);
+    const auto* w = static_cast<const __half*>(gate_weight);
+    const auto* x = static_cast<const __half*>(input);
+    auto* out = static_cast<__half*>(output);
+    const auto cuda_stream = static_cast<cudaStream_t>(stream);
+    if (add_residual) {
+      add_shared_residual_vector_kernel<true, true><<<1, kThreads, 0, cuda_stream>>>(r, sh, w, out, x);
+    } else {
+      add_shared_residual_vector_kernel<true, false><<<1, kThreads, 0, cuda_stream>>>(r, sh, w, out, x);
+    }
+    apxinf::framework::check_cuda(cudaGetLastError());
   });
 }
 

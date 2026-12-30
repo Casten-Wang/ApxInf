@@ -479,15 +479,26 @@ impl BaseMoeScratch {
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
         let nvfp4_ok = weights.activation == Qwen35MoeActivation::Nvfp4;
 
+        // Hoist only when the shared branch needs no dense gate provider.
+        let fuse_gate = next_norm.is_none()
+            && weights.shared_expert_gate.weight.dtype() == DType::F16
+            && matches!(&weights.routed_experts, DeviceNvfp4RoutedExperts::Edge(edge)
+                if self.uses_fused_edge_route(ctx, edge));
+        if fuse_gate {
+            if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
+                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), true)? {
+                    return Ok(());
+                }
+            }
+        }
         ops::gemm(
             ctx,
             ops::GemmArgs::new(input, &weights.router.weight, &mut self.router_logits),
         )?;
-        // M1/M4 are the verified production shapes for the independent
-        // routed/shared FFN capture. Eager and prepare execution remain serial.
-        if matches!(self.tokens, 1 | 4) {
+        // Other M1/M4 captures retain the original post-router fork.
+        if !fuse_gate && matches!(self.tokens, 1 | 4) {
             if let DeviceNvfp4RoutedExperts::Edge(edge) = &weights.routed_experts {
-                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut())? {
+                if self.run_edge_capture_fork(ctx, weights, edge, input, residual.as_deref_mut(), false)? {
                     return Ok(());
                 }
             }
@@ -590,6 +601,19 @@ impl BaseMoeScratch {
                 },
             )?;
             self.run_shared_nvfp4(ctx, weights, input)?;
+            // Prepare and capture must omit the same standalone gate GEMM.
+            if fuse_gate {
+                let add_residual = residual.is_some();
+                return ops::routed_moe_add_shared_gate_f16(
+                    ctx,
+                    input,
+                    &weights.shared_expert_gate.weight,
+                    &routed_output,
+                    &self.shared_output,
+                    residual.unwrap_or(&mut self.output),
+                    add_residual,
+                );
+            }
             project_bf16_gate(
                 ctx,
                 input,
@@ -1010,9 +1034,25 @@ impl BaseMoeScratch {
         )
     }
 
-    /// Same numerical operators and bindings as the serial Edge path.
-    /// Capture forks routed/shared work and permits qualified M4 residency
-    /// budgeting. Eager and preparation retain the serial full-grid path.
+    fn uses_fused_edge_route(
+        &self,
+        ctx: &CudaContext,
+        edge: &super::device_weights::DeviceEdgeNvfp4Experts,
+    ) -> bool {
+        self.tokens == 1
+            && self.output.dtype() == DType::F16
+            && ctx.caps().sm == 110
+            && self.hidden == 2048
+            && self.intermediate == 512
+            && self.experts == 256
+            && self.top_k == 8
+            && edge.uniform_input_scale
+    }
+
+    /// Capture forks the routed and shared experts. The eligible M1 decode
+    /// path starts the shared expert before the router and computes its gate
+    /// after the join; M4 retains its qualified residency budgeting.
+    /// Eager and preparation retain the serial full-grid path.
     fn run_edge_capture_fork(
         &mut self,
         ctx: &CudaContext,
@@ -1020,6 +1060,7 @@ impl BaseMoeScratch {
         edge: &super::device_weights::DeviceEdgeNvfp4Experts,
         input: &Tensor,
         residual: Option<&mut Tensor>,
+        fuse_gate: bool,
     ) -> Result<bool> {
         let storage = self.output.dtype();
         let config = RoutedMoeConfig::new(self.experts, self.top_k);
@@ -1029,20 +1070,27 @@ impl BaseMoeScratch {
             .map_err(Error::Cuda)?
             .as_tensor(Shape::new(vec![self.tokens, self.hidden]), storage)
             .map_err(Error::Cuda)?;
-        let fused_route=self.tokens==1 && storage==DType::F16 && ctx.caps().sm==110 && self.hidden==2048 && self.intermediate==512 && self.experts==256 && self.top_k==8 && edge.uniform_input_scale;
+        let fused_route = self.uses_fused_edge_route(ctx, edge);
         let captured = apxinf_cuda_new::capture_independent(
             ctx,
             self,
             |state| {
-                if !fused_route { ops::routed_moe_route_topk(
-                    ctx,
-                    RoutedMoeRouteTopkArgs {
-                        config,
-                        logits: &state.router_logits,
-                        expert_ids: &mut state.expert_ids,
-                        expert_weights: &mut state.expert_weights,
-                    },
-                )?;
+                if fuse_gate {
+                    ops::gemm(
+                        ctx,
+                        ops::GemmArgs::new(input, &weights.router.weight, &mut state.router_logits),
+                    )?;
+                }
+                if !fused_route {
+                    ops::routed_moe_route_topk(
+                        ctx,
+                        RoutedMoeRouteTopkArgs {
+                            config,
+                            logits: &state.router_logits,
+                            expert_ids: &mut state.expert_ids,
+                            expert_weights: &mut state.expert_weights,
+                        },
+                    )?;
                 }
                 let workspace = state
                     .edge_workspace
@@ -1098,6 +1146,9 @@ impl BaseMoeScratch {
             },
             |state| {
                 state.run_shared_nvfp4(ctx, weights, input)?;
+                if fuse_gate {
+                    return Ok(());
+                }
                 project_bf16_gate(
                     ctx,
                     input,
@@ -1110,6 +1161,19 @@ impl BaseMoeScratch {
         )?;
         if !captured {
             return Ok(false);
+        }
+        if fuse_gate {
+            let add_residual = residual.is_some();
+            ops::routed_moe_add_shared_gate_f16(
+                ctx,
+                input,
+                &weights.shared_expert_gate.weight,
+                &routed_output,
+                &self.shared_output,
+                residual.unwrap_or(&mut self.output),
+                add_residual,
+            )?;
+            return Ok(true);
         }
         let shared_gate_logits = view(&self.shared_gate_logits, vec![self.tokens], storage)?;
         (if residual.is_some() {
