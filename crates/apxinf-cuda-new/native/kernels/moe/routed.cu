@@ -1080,13 +1080,18 @@ extern "C" apxinf_status_t apxinf_moe_finish_norm_fp8_f16(
 }
 
 namespace {
-constexpr int kAbTileTokens = 28;  // largest even tile within the two-CTA shared-memory budget
+#ifndef APXINF_AB_TILE_TOKENS
+#define APXINF_AB_TILE_TOKENS 17
+#endif
+constexpr int kAbTileTokens = APXINF_AB_TILE_TOKENS;
 constexpr int kAbThreads = 512;
 constexpr int kAbNormStride = 1028;  // half2 pairs, including four padding pairs
 constexpr int kAbSmemBytes = (kAbTileTokens * kAbNormStride + 2 * (32 + 1)) * sizeof(uint32_t);
-static_assert(kAbTileTokens >= 24 && kAbTileTokens <= 32,
-              "the two MMA cohorts may overlap by at most eight rows");
-static_assert(kAbSmemBytes <= 114 * 1024, "two-CTA shared-memory budget");
+static_assert(kAbTileTokens >= 16 && kAbTileTokens <= 32,
+              "the two MMA cohorts must cover the tile with full fragments");
+// Cap dynamic staging at 74 KiB per CTA to leave headroom for three CTAs
+// in Thor's 228 KiB per-SM shared-memory budget.
+static_assert(kAbSmemBytes <= 74 * 1024, "three-CTA Thor shared-memory budget");
 
 static __device__ __forceinline__ void finish_ab_norm_row(
     const __half2 (&residual)[2], const __half2 (&gamma)[2], float inv_rms,
@@ -1150,6 +1155,9 @@ __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
   // Overlap their inputs to keep full MMA fragments in bounds without staging
   // padding rows. Only the first cohort stores the overlapping outputs.
   const int warp = tid >> 5;
+  // The second cohort still helps stage norm, but has nothing to store
+  // when all valid rows are owned by the first cohort.
+  if ((warp >> 3) != 0 && valid_rows <= 16) return;
   const int group = (tid & 31) >> 2;
   const int lane4 = tid & 3;
   const int tile_row = (warp >> 3) * (kAbTileTokens - 16) + group;
@@ -1176,7 +1184,7 @@ __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
   const int col = n_base / 2 + lane4;
   if (tile_row >= first_owned_row && tile_row < valid_rows)
     out[(row_base + tile_row) * 16 + col] = __floats2half2_rn(c0, c1);
-  if (tile_row + 8 < valid_rows)
+  if (tile_row + 8 >= first_owned_row && tile_row + 8 < valid_rows)
     out[(row_base + tile_row + 8) * 16 + col] = __floats2half2_rn(c2, c3);
 #endif
 }
