@@ -149,19 +149,22 @@ __global__ void route_topk_kernel(const T* __restrict__ logits,
   __syncthreads();
   if (expert != 0) return;
 
-  int indices[kMaxTopK];
+  // Only lane zero uses exchange after sorting. Keep the expert ID in the
+  // low word and reuse the obsolete rank word for the rounded FP32 weight.
   float selected_sum = 0.0f;
-  float weights[kMaxTopK];
   for (int slot = 0; slot < top_k; ++slot) {
-    indices[slot] = static_cast<int>(~static_cast<uint32_t>(exchange[slot]));
-    weights[slot] = probabilities[indices[slot]] / denominator;
-    selected_sum += weights[slot];
+    const uint32_t encoded_id = static_cast<uint32_t>(exchange[slot]);
+    const int index = static_cast<int>(~encoded_id);
+    const float weight = probabilities[index] / denominator;
+    exchange[slot] = (static_cast<uint64_t>(__float_as_uint(weight)) << 32) | encoded_id;
+    selected_sum += weight;
   }
   const int64_t output = static_cast<int64_t>(token) * top_k;
   for (int slot = 0; slot < top_k; ++slot) {
-    expert_ids[output + slot] = indices[slot];
-    expert_weights[output + slot] =
-        renormalize ? weights[slot] / selected_sum : weights[slot];
+    const uint64_t entry = exchange[slot];
+    const float weight = __uint_as_float(static_cast<uint32_t>(entry >> 32));
+    expert_ids[output + slot] = static_cast<int>(~static_cast<uint32_t>(entry));
+    expert_weights[output + slot] = renormalize ? weight / selected_sum : weight;
   }
 }
 
@@ -943,10 +946,10 @@ apxinf_status_t moe_add_shared(
   });
 }
 
-static __device__ __forceinline__ float finish_residual_rms(
+static __device__ __forceinline__ void finish_residual_partials(
     const __half2* __restrict__ expanded, const __half2* __restrict__ shared,
     const __half* __restrict__ gates, __half2* __restrict__ hidden,
-    int token, float eps, float* partial, __half2 (&residual)[2]) {
+    int token, float* partial, __half2 (&residual)[2]) {
   int tid=threadIdx.x;
   float logit=__half2float(gates[token]);
   float gate=logit>=0.f?1.f/(1.f+expf(-logit)):expf(logit)/(1.f+expf(logit));
@@ -976,14 +979,25 @@ static __device__ __forceinline__ float finish_residual_rms(
     b=__fadd_rn(b,__shfl_down_sync(~0u,b,i,16));
   }
   if(!(tid&15))partial[tid>>4]=__fadd_rn(a,b);
+}
+
+// Called by a full warp; keep the same FP32 reduction tree for each row.
+static __device__ __forceinline__ void finish_rms_reduce_warp(
+    const float* partial, int lane, float eps, float* inv_rms) {
+  float total = partial[lane];
+  #pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1)
+    total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, offset));
+  if (lane == 0) *inv_rms = rsqrtf(__fadd_rn(__fmul_rn(total, 1.f / 2048), eps));
+}
+
+static __device__ __forceinline__ float finish_residual_rms(
+    const __half2* __restrict__ expanded, const __half2* __restrict__ shared,
+    const __half* __restrict__ gates, __half2* __restrict__ hidden,
+    int token, float eps, float* partial, __half2 (&residual)[2]) {
+  finish_residual_partials(expanded, shared, gates, hidden, token, partial, residual);
   __syncthreads();
-  if(tid<32){
-    float total=partial[tid];
-    #pragma unroll
-    for(int offset=16;offset>0;offset>>=1)
-      total=__fadd_rn(total,__shfl_down_sync(0xffffffffu,total,offset));
-    if(!tid)partial[32]=rsqrtf(__fadd_rn(__fmul_rn(total,1.f/2048),eps));
-  }
+  if (threadIdx.x < 32) finish_rms_reduce_warp(partial, threadIdx.x, eps, partial + 32);
   __syncthreads();
   return partial[32];
 }
@@ -1066,10 +1080,27 @@ extern "C" apxinf_status_t apxinf_moe_finish_norm_fp8_f16(
 }
 
 namespace {
-constexpr int kAbTileTokens = 32;
+constexpr int kAbTileTokens = 28;  // largest even tile within the two-CTA shared-memory budget
 constexpr int kAbThreads = 512;
 constexpr int kAbNormStride = 1028;  // half2 pairs, including four padding pairs
-constexpr int kAbSmemBytes = (kAbTileTokens * kAbNormStride + 64) * sizeof(uint32_t);
+constexpr int kAbSmemBytes = (kAbTileTokens * kAbNormStride + 2 * (32 + 1)) * sizeof(uint32_t);
+static_assert(kAbTileTokens >= 24 && kAbTileTokens <= 32,
+              "the two MMA cohorts may overlap by at most eight rows");
+static_assert(kAbSmemBytes <= 114 * 1024, "two-CTA shared-memory budget");
+
+static __device__ __forceinline__ void finish_ab_norm_row(
+    const __half2 (&residual)[2], const __half2 (&gamma)[2], float inv_rms,
+    float inv_scale, __half2* norm_row, uint16_t* fp8_row) {
+  #pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int col = threadIdx.x + j * kAbThreads;
+    const float2 h = __half22float2(residual[j]);
+    const __half2 scaled = __floats2half2_rn(h.x * inv_rms, h.y * inv_rms);
+    const __half2 value = __hmul2_rn(scaled, gamma[j]);
+    norm_row[col] = value;
+    fp8_row[col] = finish_norm_fp8_bits(value, inv_scale);
+  }
+}
 
 __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
     const __half2* __restrict__ shared, const __half* __restrict__ gates,
@@ -1087,22 +1118,27 @@ __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
   const float2 w1 = __half22float2(weight[tid + kAbThreads]);
   const __half2 gamma[2] = {__floats2half2_rn(1.f + w0.x, 1.f + w0.y),
                            __floats2half2_rn(1.f + w1.x, 1.f + w1.y)};
-  for (int r = 0; r < valid_rows; ++r) {
+  auto* inv_rms = partial + 64;
+  for (int r = 0; r < valid_rows; r += 2) {
     const int token = row_base + r;
-    __half2 residual[2];
-    // The next row cannot overwrite partial[32] until all threads reach
-    // its first barrier, after all reads of the previous row's inv_rms.
-    const float inv_rms = finish_residual_rms(expanded, shared, gates, hidden, token,
-                                              eps, partial, residual);
-    #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int col = tid + j * kAbThreads;
-      const float2 h = __half22float2(residual[j]);
-      const __half2 scaled = __floats2half2_rn(h.x * inv_rms, h.y * inv_rms);
-      const __half2 value = __hmul2_rn(scaled, gamma[j]);
-      norm[r * kAbNormStride + col] = value;
-      fp8_out[token * 1024 + col] = finish_norm_fp8_bits(value, inv_scale);
+    const bool has_second = r + 1 < valid_rows;
+    __half2 residual0[2], residual1[2];
+    finish_residual_partials(expanded, shared, gates, hidden, token, partial, residual0);
+    if (has_second)
+      finish_residual_partials(expanded, shared, gates, hidden, token + 1, partial + 32, residual1);
+    // Publish both rows' partials and finish all reads of the previous pair's
+    // separate inv_rms slots before these two warps overwrite them.
+    __syncthreads();
+    if (tid < 64 && (tid < 32 || has_second)) {
+      const int row = tid >> 5;
+      finish_rms_reduce_warp(partial + row * 32, tid & 31, eps, inv_rms + row);
     }
+    __syncthreads();
+    finish_ab_norm_row(residual0, gamma, inv_rms[0], inv_scale,
+                       norm + r * kAbNormStride, fp8_out + token * 1024);
+    if (has_second)
+      finish_ab_norm_row(residual1, gamma, inv_rms[1], inv_scale,
+                         norm + (r + 1) * kAbNormStride, fp8_out + (token + 1) * 1024);
   }
   for (int r = valid_rows; r < kAbTileTokens; ++r) {
     const __half2 zero = __floats2half2_rn(0.f, 0.f);
@@ -1110,11 +1146,14 @@ __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
     norm[r * kAbNormStride + tid + kAbThreads] = zero;
   }
   __syncthreads();
-  // Each of the 16 warps owns a 16x8 tile in the combined 32x64 output.
+  // The two warp cohorts cover [0, 16) and [kAbTileTokens - 16, kAbTileTokens).
+  // Overlap their inputs to keep full MMA fragments in bounds without staging
+  // padding rows. Only the first cohort stores the overlapping outputs.
   const int warp = tid >> 5;
   const int group = (tid & 31) >> 2;
   const int lane4 = tid & 3;
-  const int tile_row = (warp >> 3) * 16 + group;
+  const int tile_row = (warp >> 3) * (kAbTileTokens - 16) + group;
+  const int first_owned_row = (warp >> 3) * 16;
   const int n_tile = warp & 7;
   const int n_base = (n_tile & 3) * 8;
   const auto* w = (n_tile < 4 ? a_weight : b_weight) + (n_base + group) * 1024 + lane4;
@@ -1135,7 +1174,7 @@ __global__ void finish_norm_fp8_ab(const __half2* __restrict__ expanded,
         : "r"(x0), "r"(x1), "r"(x2), "r"(x3), "r"(w0), "r"(w1));
   }
   const int col = n_base / 2 + lane4;
-  if (tile_row < valid_rows)
+  if (tile_row >= first_owned_row && tile_row < valid_rows)
     out[(row_base + tile_row) * 16 + col] = __floats2half2_rn(c0, c1);
   if (tile_row + 8 < valid_rows)
     out[(row_base + tile_row + 8) * 16 + col] = __floats2half2_rn(c2, c3);
