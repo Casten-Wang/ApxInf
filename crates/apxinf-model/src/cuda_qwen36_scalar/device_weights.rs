@@ -156,6 +156,9 @@ pub struct DeviceGdnWeights {
     /// FP16 checkpoint-order [N,K] weights for the Thor MoE/GDN epilogue.
     /// The ordinary projections retain their GEMM-order [K,N] operands.
     pub(super) prefill_ab_weights: Option<(Tensor, Tensor)>,
+    /// Immutable FP16 decode operand: column-major [K, 2N], A then B.
+    /// GEMM represents these bytes as output-major [2N, K].
+    pub(super) decode_ab_weight: Option<Tensor>,
     pub in_proj_qkv: DeviceStaticFp8Linear,
     pub in_proj_z: DeviceStaticFp8Linear,
     pub norm: Tensor,
@@ -357,6 +360,10 @@ fn upload_gdn(ctx: &CudaContext, weights: GdnWeights<Tensor>) -> Result<DeviceGd
         .dims()
         .get(2)
         .ok_or_else(|| invalid("GDN conv1d checkpoint tensor must be rank 3"))?;
+    let thor_ab = ctx.caps().sm == 110
+        && [&weights.in_proj_a, &weights.in_proj_b].iter().all(|w| {
+            w.input_features == 2048 && w.output_features == ops::QWEN35_GDN_VALUE_HEADS
+        });
     Ok(DeviceGdnWeights {
         a_log: upload_unchanged(ctx, weights.a_log)?,
         // Keep the public cuda-new contract `[channels, 1, kernel]`. The GDN
@@ -372,15 +379,20 @@ fn upload_gdn(ctx: &CudaContext, weights: GdnWeights<Tensor>) -> Result<DeviceGd
             upload_unchanged(ctx, weights.conv1d)?
         },
         dt_bias: upload_unchanged(ctx, weights.dt_bias)?,
-        prefill_ab_weights: if ctx.caps().sm == 110
-            && [&weights.in_proj_a, &weights.in_proj_b].iter().all(|w| {
-                w.input_features == 2048 && w.output_features == ops::QWEN35_GDN_VALUE_HEADS
-            })
-        {
+        prefill_ab_weights: if thor_ab {
             Some((
                 upload_prefill_ab_weight(ctx, &weights.in_proj_a.weight, "GDN in_proj_a")?,
                 upload_prefill_ab_weight(ctx, &weights.in_proj_b.weight, "GDN in_proj_b")?,
             ))
+        } else {
+            None
+        },
+        decode_ab_weight: if thor_ab {
+            Some(upload_decode_ab_weight(
+                ctx,
+                &weights.in_proj_a.weight,
+                &weights.in_proj_b.weight,
+            )?)
         } else {
             None
         },
@@ -448,6 +460,21 @@ fn upload_prefill_ab_weight(ctx: &CudaContext, source: &Tensor, label: &str) -> 
         .flat_map(|value| half::f16::from_f32(value.to_f32()).to_bits().to_ne_bytes())
         .collect();
     let host = Tensor::from_raw(Shape::new(shape.to_vec()), DType::F16, Device::Cpu, bytes)?;
+    transfers::to_cuda_on_stream(ctx, host)
+}
+
+fn upload_decode_ab_weight(ctx: &CudaContext, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+    let k = 2048;
+    let n = ops::QWEN35_GDN_VALUE_HEADS;
+    validate_cpu_tensor(a, DType::BF16, &[n, k], "GDN in_proj_a")?;
+    validate_cpu_tensor(b, DType::BF16, &[n, k], "GDN in_proj_b")?;
+    let bytes = a
+        .as_bf16()?
+        .iter()
+        .chain(b.as_bf16()?)
+        .flat_map(|value| half::f16::from_f32(value.to_f32()).to_bits().to_ne_bytes())
+        .collect();
+    let host = Tensor::from_raw(Shape::new(vec![2 * n, k]), DType::F16, Device::Cpu, bytes)?;
     transfers::to_cuda_on_stream(ctx, host)
 }
 

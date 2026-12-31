@@ -1856,6 +1856,7 @@ pub struct GdnScratch {
     fp8_output_input: Tensor,
     projected_qkv: Tensor,
     z: Tensor,
+    decode_ab: Option<Tensor>,
     a: Tensor,
     b: Tensor,
     convolved_qkv: Tensor,
@@ -1898,6 +1899,33 @@ impl GdnScratch {
             ops::QWEN35_GDN_HEAD_DIM,
         ];
         let workspace_bytes = ops::gdn_prefill_workspace_bytes(ops::QWEN35_GDN_VALUE_HEADS, 1);
+        let heads = ops::QWEN35_GDN_VALUE_HEADS;
+        let (decode_ab, a, b) = if ctx.caps().sm == 110
+            && tokens == 1
+            && hidden == 2048
+            && storage == DType::F16
+        {
+            // Only a single row has contiguous A and B column slices.
+            let packed = zeros(ctx, vec![tokens, 2 * heads], storage)?;
+            let buffer = CudaBuffer::from_tensor(&packed).map_err(Error::Cuda)?;
+            let gate_bytes = heads * storage.size_in_bytes();
+            let gate_view = |offset| {
+                buffer
+                    .view(offset, gate_bytes)
+                    .map_err(Error::Cuda)?
+                    .as_tensor(Shape::new(vec![tokens, heads]), storage)
+                    .map_err(Error::Cuda)
+            };
+            let a = gate_view(0)?;
+            let b = gate_view(gate_bytes)?;
+            (Some(packed), a, b)
+        } else {
+            (
+                None,
+                zeros(ctx, vec![tokens, heads], storage)?,
+                zeros(ctx, vec![tokens, heads], storage)?,
+            )
+        };
         Ok(Self {
             scalar_projection_order: false,
             fp8_qkv_input: zeros(ctx, vec![tokens, hidden], DType::F8E4M3)?,
@@ -1909,8 +1937,9 @@ impl GdnScratch {
             )?,
             projected_qkv: zeros(ctx, vec![tokens, ops::QWEN35_GDN_QKV_WIDTH], storage)?,
             z: zeros(ctx, vec![tokens, ops::QWEN35_GDN_VALUE_WIDTH], storage)?,
-            a: zeros(ctx, vec![tokens, ops::QWEN35_GDN_VALUE_HEADS], storage)?,
-            b: zeros(ctx, vec![tokens, ops::QWEN35_GDN_VALUE_HEADS], storage)?,
+            decode_ab,
+            a,
+            b,
             convolved_qkv: zeros(ctx, vec![tokens, ops::QWEN35_GDN_QKV_WIDTH], storage)?,
             decay: zeros(ctx, vec![tokens, ops::QWEN35_GDN_VALUE_HEADS], DType::F32)?,
             beta: zeros(ctx, vec![tokens, ops::QWEN35_GDN_VALUE_HEADS], DType::F32)?,
@@ -2222,6 +2251,14 @@ impl GdnScratch {
         weights: &DeviceGdnWeights,
         input: &Tensor,
     ) -> Result<()> {
+        if let (Some(weight), Some(output)) = (&weights.decode_ab_weight, &mut self.decode_ab) {
+            if input.dtype() == DType::F16 && input.shape().dims() == [1, self.hidden] {
+                return ops::gemm(
+                    ctx,
+                    ops::GemmArgs::new(input, weight, output).with_output_major_weight(),
+                );
+            }
+        }
         for (weight, output) in [
             (&weights.in_proj_a.weight, &mut self.a),
             (&weights.in_proj_b.weight, &mut self.b),
