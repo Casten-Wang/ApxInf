@@ -153,6 +153,9 @@ pub struct DeviceGdnWeights {
     pub dt_bias: Tensor,
     pub in_proj_a: DeviceDenseLinear,
     pub in_proj_b: DeviceDenseLinear,
+    /// FP16 checkpoint-order [N,K] weights for the Thor MoE/GDN epilogue.
+    /// The ordinary projections retain their GEMM-order [K,N] operands.
+    pub(super) prefill_ab_weights: Option<(Tensor, Tensor)>,
     pub in_proj_qkv: DeviceStaticFp8Linear,
     pub in_proj_z: DeviceStaticFp8Linear,
     pub norm: Tensor,
@@ -369,6 +372,18 @@ fn upload_gdn(ctx: &CudaContext, weights: GdnWeights<Tensor>) -> Result<DeviceGd
             upload_unchanged(ctx, weights.conv1d)?
         },
         dt_bias: upload_unchanged(ctx, weights.dt_bias)?,
+        prefill_ab_weights: if ctx.caps().sm == 110
+            && [&weights.in_proj_a, &weights.in_proj_b].iter().all(|w| {
+                w.input_features == 2048 && w.output_features == ops::QWEN35_GDN_VALUE_HEADS
+            })
+        {
+            Some((
+                upload_prefill_ab_weight(ctx, &weights.in_proj_a.weight, "GDN in_proj_a")?,
+                upload_prefill_ab_weight(ctx, &weights.in_proj_b.weight, "GDN in_proj_b")?,
+            ))
+        } else {
+            None
+        },
         in_proj_a: upload_dense(ctx, weights.in_proj_a, "GDN in_proj_a")?,
         in_proj_b: upload_dense(ctx, weights.in_proj_b, "GDN in_proj_b")?,
         in_proj_qkv: upload_static_fp8(ctx, weights.in_proj_qkv, "GDN in_proj_qkv")?,
@@ -422,6 +437,18 @@ fn upload_nvfp4_moe(
         shared_down: upload_nvfp4(ctx, shared_expert.down_proj, "shared expert down")?,
         shared_expert_gate: upload_dense(ctx, shared_expert_gate, "shared expert gate scalar")?,
     })
+}
+
+fn upload_prefill_ab_weight(ctx: &CudaContext, source: &Tensor, label: &str) -> Result<Tensor> {
+    let shape = [ops::QWEN35_GDN_VALUE_HEADS, 2048];
+    validate_cpu_tensor(source, DType::BF16, &shape, label)?;
+    let bytes = source
+        .as_bf16()?
+        .iter()
+        .flat_map(|value| half::f16::from_f32(value.to_f32()).to_bits().to_ne_bytes())
+        .collect();
+    let host = Tensor::from_raw(Shape::new(shape.to_vec()), DType::F16, Device::Cpu, bytes)?;
+    transfers::to_cuda_on_stream(ctx, host)
 }
 
 fn upload_dense(

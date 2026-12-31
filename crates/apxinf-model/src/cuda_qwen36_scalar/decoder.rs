@@ -1622,12 +1622,14 @@ impl Qwen35Decoder {
                     if next.in_proj_qkv.input_scale.to_bits()
                         == next.in_proj_z.input_scale.to_bits() =>
                 {
-                    let aw = &next.in_proj_a.weight;
-                    let bw = &next.in_proj_b.weight;
-                    if !hash_trace_enabled && !scratch.gdn.scalar_projection_order
-                        && aw.dtype() == DType::F16 && bw.dtype() == DType::F16
+                    if !hash_trace_enabled
+                        && !scratch.gdn.scalar_projection_order
+                        && gdn_checkpoints.is_none()
+                        && phase == DecoderPhase::Prefill
+                        && next.in_proj_a.weight.dtype() == DType::F16
+                        && next.in_proj_b.weight.dtype() == DType::F16
                     {
-                        next_gdn_ab_weights = Some((aw, bw));
+                        next_gdn_ab_weights = next.prefill_ab_weights.as_ref();
                     }
                     Some((next.in_proj_qkv.input_scale, next_gdn_ab_weights.is_none()))
                 }

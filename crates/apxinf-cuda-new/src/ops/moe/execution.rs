@@ -278,6 +278,7 @@ pub fn routed_moe_finish_norm(
                     &[inputs[0], inputs[1], inputs[2], weight, aw, bw],
                     &[&hidden, normalized, fp8_tensor, a, b_out],
                 ).ok()?;
+                // The fused MMA reads checkpoint-order [N,K], unlike GEMM.
                 let aw = tensor_storage(ctx, aw, DType::F16, &[32, 2048]).ok()?;
                 let bw = tensor_storage(ctx, bw, DType::F16, &[32, 2048]).ok()?;
                 let a = tensor_storage(ctx, a, DType::F16, &[rows, 32]).ok()?;
