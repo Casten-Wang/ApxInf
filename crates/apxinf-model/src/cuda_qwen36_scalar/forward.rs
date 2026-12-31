@@ -2014,12 +2014,14 @@ impl GdnScratch {
             },
             cake: self.cake_scratch(),
         };
-        let fused_output = storage == DType::F16
+        // This skips the rounded gated-output store, not the recurrent scan:
+        // Cake consumes convolved V and produces the values that RMSNorm reads.
+        let fp8_only_output = storage == DType::F16
             && self.tokens >= ops::QWEN35_GDN_SCAN_CHUNK
             && self.tokens % ops::QWEN35_GDN_SCAN_CHUNK == 0
             && checkpoints.is_none()
             && args.cake.is_some();
-        if fused_output {
+        if fp8_only_output {
             let quantized = view(
                 &self.fp8_output_input,
                 vec![
@@ -2045,7 +2047,7 @@ impl GdnScratch {
         } else {
             ops::qwen35_gdn_prefill(ctx, self.tokens, &args)?;
         }
-        if fused_output {
+        if fp8_only_output {
             project_static_fp8_prequantized(
                 ctx,
                 &weights.out_proj,
