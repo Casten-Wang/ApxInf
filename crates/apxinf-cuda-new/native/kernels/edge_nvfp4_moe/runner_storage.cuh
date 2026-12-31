@@ -800,8 +800,23 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
 
   const int64_t m = layout.permuted_m;
   const int64_t n1 = 2 * static_cast<int64_t>(spec.intermediate);
-  const int32_t pdl = 0;
+  // Tier-4 graph runtime: let the AOT grouped-GEMM wrappers use programmatic
+  // dependent launch so the next kernel's prologue overlaps this kernel's
+  // epilogue. The CuTeDSL kernels gate their global loads behind
+  // griddepcontrol.wait, so arithmetic is unchanged.
+  const int32_t pdl = 1;
+  // The persistent grouped-GEMM grid stays at the SM count: the kernel is
+  // smem-limited to one block per SM, every work tile is the same
+  // 128x128xK shape, and group-major tile order already makes the 20
+  // concurrently fetched tiles share one expert's weights in L2. Shrinking the
+  // cap would idle SMs and lengthen the per-CTA tile run, so the cap is only
+  // trimmed to the number of host-known work tiles when that is smaller.
   int active_clusters = properties.multiProcessorCount;
+  const int64_t host_tiles =
+      ((m + kRowTile - 1) / kRowTile) * ((n1 + kRowTile - 1) / kRowTile);
+  if (host_tiles > 0 && host_tiles < active_clusters) {
+    active_clusters = static_cast<int>(host_tiles);
+  }
 #if CUDART_VERSION >= 13020 && APXINF_MOE_FP16
   // The caller already captures an independent shared-expert peer. Reserve
   // six SMs for that peer without changing the AOT arithmetic or work items.

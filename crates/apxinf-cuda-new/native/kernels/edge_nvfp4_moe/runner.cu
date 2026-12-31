@@ -694,8 +694,22 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
 
   const int64_t m = layout.permuted_m;
   const int64_t n1 = 2 * static_cast<int64_t>(spec.intermediate);
-  const int32_t pdl = 0;
+  // Tier-4 graph runtime: enable programmatic dependent launch on the AOT
+  // grouped-GEMM pair so the following kernel's prologue can overlap this
+  // kernel's epilogue. The CuTeDSL kernels gate their global loads behind
+  // griddepcontrol.wait, so the tile arithmetic and numerics are unchanged.
+  const int32_t pdl = 1;
+  // The persistent grid stays at the SM count: the kernel is smem-limited to
+  // one block per SM, every work tile is the same 128x128xK shape, and
+  // group-major tile order already makes the concurrently fetched tiles share
+  // one expert's weights in L2. Lowering the cap would idle SMs and lengthen
+  // the per-CTA tile run, so only trim it to the host-known tile count.
   int active_clusters = properties.multiProcessorCount;
+  const int64_t host_tiles =
+      ((m + kRowTile - 1) / kRowTile) * ((n1 + kRowTile - 1) / kRowTile);
+  if (host_tiles > 0 && host_tiles < active_clusters) {
+    active_clusters = static_cast<int>(host_tiles);
+  }
 #if CUDART_VERSION >= 13020
   // A persistent CTA consumes almost all registers/shared memory on an SM.
   // Leave two SMs for the independently captured shared-expert branch. Keep
