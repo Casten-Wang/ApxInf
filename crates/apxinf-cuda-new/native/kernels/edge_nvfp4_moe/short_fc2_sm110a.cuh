@@ -84,10 +84,11 @@ __device__ __forceinline__ void issue(Stage& t, unsigned acc, unsigned bar) {
 
 template<bool Long>
 __device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
-                                      int row, uint4* temp) {
+                                      int row, int column_half, uint4* temp) {
   const int lane = threadIdx.x % 32;
+  const int column_base = 64 * column_half;
 #pragma unroll
-  for (int j = 0; j < 128; j += 32) {
+  for (int j = 0; j < 64; j += 32) {
     float r[32];
     asm volatile("tcgen05.ld.sync.aligned.32x32b.x32.b32 "
                  "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
@@ -100,7 +101,7 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
                    "=f"(r[20]), "=f"(r[21]), "=f"(r[22]), "=f"(r[23]),
                    "=f"(r[24]), "=f"(r[25]), "=f"(r[26]), "=f"(r[27]),
                    "=f"(r[28]), "=f"(r[29]), "=f"(r[30]), "=f"(r[31])
-                 : "r"(src + j));
+                 : "r"(src + column_base + j));
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
     if (Long || dst) {
       // Exactly one writer per expanded route/channel. Retain the original
@@ -117,26 +118,25 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
         }
         uint4 packed = make_uint4(words[0], words[1], words[2], words[3]);
         if constexpr (Long) {
-          temp[lane * 16 + (((j + v) / 8) ^ (lane & 7))] = packed;
+          temp[lane * 8 + (((j + v) / 8) ^ (lane & 7))] = packed;
         } else {
-          *reinterpret_cast<uint4*>(dst + j + v) = packed;
+          *reinterpret_cast<uint4*>(dst + column_base + j + v) = packed;
         }
       }
     }
   }
   if constexpr (Long) {
-    // The MMA completion barrier retires this stage's A operand. Each
-    // warp reuses 8 KiB for its 32 rows, swizzled in 16-byte units.
-    // Two half-warps now write two contiguous 256-byte row segments.
+    // After MMA retires A, each warp reuses 4 KiB for its 32 rows,
+    // swizzled in 16-byte units. Each iteration writes four 128-byte row halves.
     __syncwarp();
 #pragma unroll
-    for (int i = 0; i < 32; i += 2) {
-      const int r = i + lane / 16;
+    for (int i = 0; i < 32; i += 4) {
+      const int r = i + (lane >> 3);
       const int target = __shfl_sync(0xffffffffu, row, r);
-      const int col = lane & 15;
+      const int col = lane & 7;
       if (target >= 0) {
-        reinterpret_cast<uint4*>(dst)[size_t(target) * 256 + col] =
-            temp[r * 16 + (col ^ (r & 7))];
+        reinterpret_cast<uint4*>(dst)[size_t(target) * 256 + 8 * column_half + col] =
+            temp[r * 8 + (col ^ (r & 7))];
       }
     }
     // Order the generic shared accesses before releasing A back to TMA.
@@ -167,7 +167,7 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
     for (int i = 0; i < stages; ++i) {
       init(s.loaded + i, 1);
       init(s.done + i, 1);
-      init(s.free + i, 4);
+      init(s.free + i, 8);
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
@@ -184,8 +184,8 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
     if (tile >= tiles) break;
     const int g = tile / 16, c = tile % 16;
     Stage& t = s.data[stage];
-    if (warp == 4) {
-      if (tid == 128) {
+    if (warp == 8) {
+      if (tid == 256) {
         const int w = groups[g] * 16 + c;
         const int stripes = Long ? 8 : (limits[g] - 128 * g + 15) / 16;
         // With 0 <= first < grid, the reuse test is exactly round >= stages.
@@ -208,14 +208,17 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
         }
         scales(sm(t.as), as + size_t(4096) * g, bar);
       }
-    } else if (warp == 5) {
-      if (tid == 160) {
+    } else if (warp == 9) {
+      if (tid == 288) {
         wait(s.loaded + stage, phase);
         asm volatile("tcgen05.fence::after_thread_sync;");
         issue(t, stage * 128, sm(s.done + stage));
       }
     } else {
-      const int position = g * 128 + tid;
+      // Both store warpgroups cover the same rows but disjoint column halves.
+      const int row_warp = warp & 3;
+      const int column_half = warp >> 2;
+      const int position = g * 128 + row_warp * 32 + tid % 32;
       const int row = perm[position];
       const int e = groups[g];
       float scale = 0.f;
@@ -226,11 +229,11 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
       const int count = limits[g] - 128 * g;
       wait(s.done + stage, phase);
       asm volatile("tcgen05.fence::after_thread_sync;");
-      if (warp * 32 < count) {
+      if (row_warp * 32 < count) {
         __half* dst = Long ? out + c * 128
                            : (row >= 0 ? out + row * 2048 + c * 128 : nullptr);
-        store<Long>(stage * 128 + (warp << 21), dst, scale, row,
-                    reinterpret_cast<uint4*>(t.a) + 512 * warp);
+        store<Long>(stage * 128 + (row_warp << 21), dst, scale, row, column_half,
+                    reinterpret_cast<uint4*>(t.a) + 256 * warp);
       }
       asm volatile("tcgen05.fence::before_thread_sync;");
       __syncwarp();
@@ -277,7 +280,7 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
   constexpr int bytes = sizeof(short_fc2::Shared);
   if (cudaFuncSetAttribute(short_fc2::project<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
-  short_fc2::project<false><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
+  short_fc2::project<false><<<short_fc2::project_grid(padded, sms), 320, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
       static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, nullptr);
   return 0;
@@ -309,7 +312,7 @@ extern "C" int apxinf_moe_long_fc2_sm110a(
                            bytes) != cudaSuccess) return -2;
   short_fc2::zero_invalid<<<(routes + 255) / 256, 256, 0, stream>>>(
       ids, routes, static_cast<__half*>(out));
-  short_fc2::project<true><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
+  short_fc2::project<true><<<short_fc2::project_grid(padded, sms), 320, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
       static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, permuted_weights);
   return 0;
