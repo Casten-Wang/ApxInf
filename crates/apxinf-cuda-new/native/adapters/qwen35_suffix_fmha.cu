@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 
 #define APXINF_D256_NS apxinf_qwen_suffix_fmha
 #define APXINF_D256_BUILD_LANGUAGE 1
@@ -21,6 +22,11 @@ namespace {
 // The vendored mask handles bottom-right causal coordinates, including the
 // exact prefix offset. Distinct mask type keeps this TU's numerics separate.
 struct SuffixMask : cutlass::fmha::collective::CausalMask<false> {};
+struct Fp16LeanSuffixMask : SuffixMask {
+  // Remove two 8 KiB slots per CTA without changing the MMA tile, TMA
+  // transaction shape, or the order in which the tiles are consumed.
+  static constexpr int kKvPipelineStages = 6;
+};
 struct Fp16DeepSuffixMask : SuffixMask {
   static constexpr int kKvPipelineStages = 8;
 };
@@ -46,8 +52,11 @@ using Kernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
     ProblemShape, Mainloop, Epilogue, ReverseCluster2TileScheduler,
     cutlass::fmha::kernel::Sm100FmhaCtxKernelWarpspecialized1QSchedule>;
 using SuffixFmha = cutlass::fmha::device::FMHA<Kernel>;
-  static_assert(sizeof(typename Kernel::SharedStorage) <= 227 * 1024,
-                "suffix FMHA exceeds the per-CTA shared memory budget");
+  // This bounds shared memory only; register and TMEM allocation are unchanged.
+  static constexpr int kSharedMemoryBudget =
+      std::is_same_v<Mask, Fp16LeanSuffixMask> ? 114 * 1024 : 227 * 1024;
+  static_assert(sizeof(typename Kernel::SharedStorage) <= kSharedMemoryBudget,
+                "suffix FMHA exceeds the selected per-CTA shared memory budget");
   constexpr int d = APXINF_QWEN35_HEAD_DIM;
   constexpr int qh = APXINF_QWEN35_Q_HEADS;
   constexpr int kvh = APXINF_QWEN35_KV_HEADS;
@@ -140,8 +149,8 @@ extern "C" apxinf_status_t apxinf_qwen35_suffix_fmha_f16(
                                        "suffix FMHA requires the Thor GPU at device 0");
     }
     apxinf::framework::check_cuda(cudaSetDevice(runtime->device));
-    // Overlap the next K load with PV on SM110 without changing the tile or
-    // softmax. Keep the existing opt-out and shape checks specific to Thor-U.
+    // Use a smaller staging ring on SM110. Keep the existing deep pipeline,
+    // opt-out, and shape checks for Thor-U.
     static const bool deep_enabled = [] {
       const char* value = std::getenv("APXINF_QWEN35_FP16_SUFFIX_KV8");
       return value == nullptr || std::strcmp(value, "0") != 0;
@@ -152,7 +161,10 @@ extern "C" apxinf_status_t apxinf_qwen35_suffix_fmha_f16(
         runtime->compute_minor == 1 && runtime->multiprocessor_count == 14 &&
         ((spec->query_tokens == 4096 && spec->key_tokens == 20480) ||
          (spec->query_tokens == 16384 && spec->key_tokens == 16384));
-    if (sm110_qualified || (deep_enabled && thor_u_qualified)) {
+    if (sm110_qualified) {
+      APXINF_D256_NS::run<cutlass::half_t,
+          APXINF_D256_NS::Fp16LeanSuffixMask>(*spec, *bindings);
+    } else if (deep_enabled && thor_u_qualified) {
       APXINF_D256_NS::run<cutlass::half_t,
           APXINF_D256_NS::Fp16DeepSuffixMask>(*spec, *bindings);
     } else {
