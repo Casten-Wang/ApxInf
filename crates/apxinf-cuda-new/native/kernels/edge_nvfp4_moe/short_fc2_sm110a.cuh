@@ -151,10 +151,16 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
                         __half* out, const float* alpha, const float* down,
                         const int* groups, const int* limits, const int* perm,
                         const int* nt, const float* weights) {
+  const int first = blockIdx.x, grid = gridDim.x;
+  const int tiles = *nt * 16;
+  // Routing can shrink the live tile count on each graph replay. This
+  // block-uniform exit must precede barrier setup and TMEM allocation.
+  if (first >= tiles) return;
+  const int padded_tiles = ((tiles + grid - 1) / grid) * grid;
+
   extern __shared__ __align__(1024) unsigned char buf[];
   auto& s = *reinterpret_cast<Shared*>(buf);
   const int tid = threadIdx.x, warp = tid / 32;
-  const int tiles = *nt * 16;
   if (tid == 0) {
 #pragma unroll
     for (int i = 0; i < stages; ++i) {
@@ -172,14 +178,17 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
   __syncthreads();
 
   int stage = 0, phase = 0;
-  for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
+  for (int tile = first; tile < padded_tiles; tile += grid) {
+    // A padded slot neither waits on nor advances the pipeline.
+    if (tile >= tiles) break;
     const int g = tile / 16, c = tile % 16;
     Stage& t = s.data[stage];
     if (warp == 4) {
       if (tid == 128) {
         const int w = groups[g] * 16 + c;
         const int stripes = Long ? 8 : (limits[g] - 128 * g + 15) / 16;
-        if (tile >= gridDim.x * stages) wait(s.free + stage, phase ^ 1);
+        // With 0 <= first < grid, the reuse test is exactly round >= stages.
+        if (tile >= grid * stages) wait(s.free + stage, phase ^ 1);
         const unsigned bar = sm(s.loaded + stage);
         // Both scale blocks and the full weight tile are always consumed.
         // Unmapped rows after the last stripe have no output or reduction
@@ -235,6 +244,13 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
   }
 }
 
+inline int project_grid(int padded, int sms) {
+  // Only the row capacity is host-visible; nt remains device-side so the
+  // captured launch can be reused with different routing results.
+  const int tile_capacity = (padded / 128 + (padded % 128 != 0)) * 16;
+  return sms < tile_capacity ? sms : tile_capacity;
+}
+
 inline CUresult map(CUtensorMap* desc, const void* ptr, int rows, unsigned height) {
   cuuint64_t shape[] = {256, static_cast<cuuint64_t>(rows)}, stride[] = {256};
   cuuint32_t box[] = {128, height}, step[] = {1, 1};
@@ -255,7 +271,7 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
   constexpr int bytes = sizeof(short_fc2::Shared);
   if (cudaFuncSetAttribute(short_fc2::project<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
-  short_fc2::project<false><<<sms, 192, bytes, stream>>>(
+  short_fc2::project<false><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
       static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
   return 0;
@@ -287,7 +303,7 @@ extern "C" int apxinf_moe_long_fc2_sm110a(
                            bytes) != cudaSuccess) return -2;
   short_fc2::zero_invalid<<<(routes + 255) / 256, 256, 0, stream>>>(
       ids, routes, static_cast<__half*>(out));
-  short_fc2::project<true><<<sms, 192, bytes, stream>>>(
+  short_fc2::project<true><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
       static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
   return 0;
