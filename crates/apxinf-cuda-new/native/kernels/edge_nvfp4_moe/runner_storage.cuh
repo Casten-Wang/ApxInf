@@ -46,7 +46,7 @@ extern "C" int apxinf_moe_decode_fc2_sm110a(
 extern "C" int apxinf_moe_long_fc2_sm110a(
     const int*, int, const void*, const void*, const void*, const void*, void*,
     const float*, const float*, const int*, const int*, const int*, const int*,
-    const float*, int, int, cudaStream_t);
+    const float*, const float*, int, int, cudaStream_t);
 extern "C" int apxinf_moe_short_fc2_sm110a(
     const void*, const void*, const void*, const void*, void*, const float*, const float*,
     const int*, const int*, const int*, const int*, const float*, int, int, cudaStream_t);
@@ -657,12 +657,18 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   auto* tile_limit = at<int32_t>(bindings.workspace, layout.tile_limit);
   auto* permutation = at<int32_t>(bindings.workspace, layout.permuted_to_expanded);
   // Expanded callers supply their own output. Reuse the unused internal
-  // output allocation for an independent padded FC1 gather map.
-  auto* gather = private_scatter && spec.tokens >= 64 &&
-                         static_cast<size_t>(layout.permuted_m) * sizeof(int32_t) <=
-                             static_cast<size_t>(spec.tokens) * spec.top_k * spec.hidden * sizeof(uint16_t)
+  // output allocation for the padded FC1 gather map and FC2 route weights.
+  const size_t gather_bytes = static_cast<size_t>(layout.permuted_m) * sizeof(int32_t);
+  const size_t expanded_bytes = static_cast<size_t>(spec.tokens) * spec.top_k *
+                                spec.hidden * sizeof(uint16_t);
+  auto* gather = private_scatter && spec.tokens >= 64 && gather_bytes <= expanded_bytes
                      ? at<int32_t>(bindings.workspace, layout.expanded_bf16)
                      : nullptr;
+  static_assert(sizeof(float) == sizeof(int32_t) && alignof(float) <= alignof(int32_t));
+  auto* permuted_weights = gather && uses_parallel_layout(spec.tokens) &&
+                                   gather_bytes <= expanded_bytes / 2
+                               ? at<float>(bindings.workspace, layout.expanded_bf16 + gather_bytes)
+                               : nullptr;
   auto* num_tiles = at<int32_t>(bindings.workspace, layout.num_tiles);
   auto* fc1_fp4 = at<void>(bindings.workspace, layout.fc1_fp4);
   auto* fc1_sf = at<void>(bindings.workspace, layout.fc1_sf);
@@ -734,7 +740,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
           at<int32_t>(bindings.workspace, layout.route_ranks),
           at<int32_t>(bindings.workspace, layout.route_offsets),
           permutation, tile_group, tile_limit, num_tiles, stream,
-          gather, bindings.input_global_scale);
+          gather, bindings.input_global_scale, bindings.expert_weights, permuted_weights);
     } else {
       build_layout_kernel<<<1, 256, 3 * spec.experts * sizeof(int32_t), stream>>>(
           bindings.expert_ids, permutation, tile_group, tile_limit, num_tiles,
@@ -870,8 +876,8 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
     result = apxinf_moe_long_fc2_sm110a(
         bindings.expert_ids, routes, fc1_fp4, bindings.fc2_weight, fc1_sf, bindings.fc2_scales,
         fc2_output, bindings.fc2_alpha, bindings.down_input_scale, tile_group, tile_limit,
-        permutation, num_tiles, bindings.expert_weights, layout.permuted_m,
-        properties.multiProcessorCount, stream);
+        permutation, num_tiles, bindings.expert_weights, permuted_weights,
+        layout.permuted_m, properties.multiProcessorCount, stream);
     if (result != 0) {
       throw Failure(APXINF_STATUS_PROVIDER_ERROR, "long FP16 FC2 returned " + std::to_string(result));
     }

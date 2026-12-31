@@ -150,7 +150,8 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
                         const unsigned char* as, const unsigned char* bs,
                         __half* out, const float* alpha, const float* down,
                         const int* groups, const int* limits, const int* perm,
-                        const int* nt, const float* weights) {
+                        const int* nt, const float* weights,
+                        const float* permuted_weights) {
   const int first = blockIdx.x, grid = gridDim.x;
   const int tiles = *nt * 16;
   // Routing can shrink the live tile count on each graph replay. This
@@ -214,9 +215,14 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
         issue(t, stage * 128, sm(s.done + stage));
       }
     } else {
-      const int row = perm[g * 128 + tid];
+      const int position = g * 128 + tid;
+      const int row = perm[position];
       const int e = groups[g];
-      const float scale = row >= 0 ? __fmul_rn(__fmul_rn(alpha[e], weights[row]), down[e]) : 0.f;
+      float scale = 0.f;
+      if (row >= 0) {
+        const float weight = Long && permuted_weights ? permuted_weights[position] : weights[row];
+        scale = __fmul_rn(__fmul_rn(alpha[e], weight), down[e]);
+      }
       const int count = limits[g] - 128 * g;
       wait(s.done + stage, phase);
       asm volatile("tcgen05.fence::after_thread_sync;");
@@ -273,7 +279,7 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
                            bytes) != cudaSuccess) return -2;
   short_fc2::project<false><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
-      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
+      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, nullptr);
   return 0;
 }
 
@@ -293,8 +299,8 @@ __global__ void zero_invalid(const int* ids, int routes, __half* out) {
 extern "C" int apxinf_moe_long_fc2_sm110a(
     const int* ids, int routes, const void* a, const void* b, const void* as, const void* bs,
     void* out, const float* alpha, const float* down, const int* groups, const int* limits,
-    const int* perm, const int* nt, const float* weights, int padded, int sms,
-    cudaStream_t stream) {
+    const int* perm, const int* nt, const float* weights, const float* permuted_weights,
+    int padded, int sms, cudaStream_t stream) {
   CUtensorMap ma, mb;
   if (short_fc2::map(&ma, a, padded, 128) != CUDA_SUCCESS ||
       short_fc2::map(&mb, b, 256 * 2048, 128) != CUDA_SUCCESS) return -1;
@@ -305,6 +311,6 @@ extern "C" int apxinf_moe_long_fc2_sm110a(
       ids, routes, static_cast<__half*>(out));
   short_fc2::project<true><<<short_fc2::project_grid(padded, sms), 192, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
-      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights);
+      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, permuted_weights);
   return 0;
 }

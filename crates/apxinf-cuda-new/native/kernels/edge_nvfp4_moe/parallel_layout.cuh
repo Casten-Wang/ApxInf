@@ -98,7 +98,8 @@ static __global__ void prefix_and_tiles(int blocks, int32_t* block_counts,
 static __global__ void scatter(const int32_t* ids, const int32_t* ranks,
                         const int32_t* block_prefix, const int32_t* offsets,
                         int routes, int32_t* permutation, int32_t* gather,
-                        const float* scales) {
+                        const float* scales, const float* expert_weights,
+                        float* permuted_weights) {
   int row_base = blockIdx.x * kSegment + threadIdx.x;
 #pragma unroll
   for (int j = 0; j < kPerLane; ++j) {
@@ -109,6 +110,7 @@ static __global__ void scatter(const int32_t* ids, const int32_t* ranks,
       if (id >= 0 && id < kExperts) {
         int position = offsets[id] + block_prefix[blockIdx.x * kExperts + id] + ranks[row];
         permutation[position] = row;
+        if (permuted_weights) permuted_weights[position] = expert_weights[row];
         if (gather) {
           // Each aligned group of eight lanes owns one token. Select its
           // first route with identical scale bits, just as in the packer.
@@ -126,13 +128,15 @@ inline void launch(const int32_t* ids, int routes, int max_padded,
                    int32_t* block_counts, int32_t* ranks, int32_t* offsets,
                    int32_t* permutation, int32_t* tile_groups,
                    int32_t* tile_limits, int32_t* num_tiles, cudaStream_t stream,
-                   int32_t* gather = nullptr, const float* scales = nullptr) {
+                   int32_t* gather = nullptr, const float* scales = nullptr,
+                   const float* expert_weights = nullptr, float* permuted_weights = nullptr) {
   int blocks = blocks_for(routes);
   count_and_rank<<<blocks, kThreads, 0, stream>>>(
       ids, routes, max_padded, block_counts, ranks, permutation, gather);
   prefix_and_tiles<<<1, kThreads, 0, stream>>>(
       blocks, block_counts, offsets, tile_groups, tile_limits, num_tiles);
   scatter<<<blocks, kThreads, 0, stream>>>(
-      ids, ranks, block_counts, offsets, routes, permutation, gather, scales);
+      ids, ranks, block_counts, offsets, routes, permutation, gather, scales,
+      expert_weights, permuted_weights);
 }
 }  // namespace apxinf::experimental::parallel_moe_layout
