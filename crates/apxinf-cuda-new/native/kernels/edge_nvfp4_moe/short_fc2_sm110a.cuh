@@ -7,17 +7,21 @@
 
 namespace short_fc2 {
 
-// Each persistent CTA cycles through three complete K=512 problems. Each
-// stage has a private accumulator, so the store warps can trail the MMA warp.
-constexpr int stages = 3;
+// One full K=512 operand slot is 72 KiB, so two slots would exceed the
+// two-CTA budget. Separate long-store scratch lets TMA refill the slot
+// as soon as MMA finishes reading it, without waiting for the epilogue.
 struct alignas(1024) Stage {
   unsigned char a[32768], b[32768], as[4096], bs[4096];
 };
+template<bool Long>
 struct Shared {
-  Stage data[stages];
-  unsigned long long loaded[stages], done[stages], free[stages];
+  Stage data;
+  uint4 scratch[Long ? 8 * 256 : 1];
+  unsigned long long loaded, done, free;
   unsigned base;
 };
+static_assert(sizeof(Shared<true>) <= 114 * 1024);
+static_assert(sizeof(Shared<false>) <= 114 * 1024);
 
 __device__ __forceinline__ unsigned sm(const void* p) {
   return __cvta_generic_to_shared(p);
@@ -50,8 +54,9 @@ __device__ __forceinline__ void scales(unsigned dest, const unsigned char* src,
 }
 
 __device__ __forceinline__ void issue(Stage& t, unsigned acc, unsigned bar) {
-  // The 512-column allocation starts at zero. Columns [0,384) hold
-  // accumulators, [384,416) and [416,448) hold the two UE4M3 scale tiles.
+  // Offsets are relative to the CTA's allocation, which need not start at zero.
+  // Columns [0,128) hold the accumulator, [128,160) and [160,192) the scales.
+  const unsigned sa = acc + 128, sb = acc + 160;
   // Each K64 step consumes a contiguous 512-byte scale block per operand.
   constexpr unsigned long long version = 1ull << 46;
   constexpr auto sf_desc = version | (8ull << 32) | (16ull << 16);
@@ -60,9 +65,9 @@ __device__ __forceinline__ void issue(Stage& t, unsigned acc, unsigned bar) {
     const auto da = sf_desc + (sm(t.as) >> 4) + 32 * i;
     const auto db = sf_desc + (sm(t.bs) >> 4) + 32 * i;
     asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;"
-                 :: "r"(384 + 4 * i), "l"(da));
+                 :: "r"(sa + 4 * i), "l"(da));
     asm volatile("tcgen05.cp.cta_group::1.32x128b.warpx4 [%0], %1;"
-                 :: "r"(416 + 4 * i), "l"(db));
+                 :: "r"(sb + 4 * i), "l"(db));
   }
   // K-major E2M1 operands, 128-byte swizzle, strides in 16-byte units.
   constexpr auto desc = version | (2ull << 61) | (64ull << 32) | (1ull << 16);
@@ -75,8 +80,8 @@ __device__ __forceinline__ void issue(Stage& t, unsigned acc, unsigned bar) {
     asm volatile("{ .reg .pred accumulate; setp.ne.b32 accumulate,%6,0; "
                  "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 "
                  "[%0], %1, %2, %3, [%4], [%5], accumulate; }"
-                 :: "r"(acc), "l"(da), "l"(db), "r"(mma), "r"(384 + 4 * i),
-                    "r"(416 + 4 * i), "r"(i));
+                 :: "r"(acc), "l"(da), "l"(db), "r"(mma), "r"(sa + 4 * i),
+                    "r"(sb + 4 * i), "r"(i));
   }
   asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
                :: "r"(bar) : "memory");
@@ -126,8 +131,8 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
     }
   }
   if constexpr (Long) {
-    // After MMA retires A, each warp reuses 4 KiB for its 32 rows,
-    // swizzled in 16-byte units. Each iteration writes four 128-byte row halves.
+    // Each warp has 4 KiB for its 32 rows, swizzled in 16-byte units.
+    // Each iteration writes four 128-byte row halves.
     __syncwarp();
 #pragma unroll
     for (int i = 0; i < 32; i += 4) {
@@ -139,8 +144,6 @@ __device__ __forceinline__ void store(unsigned src, __half* dst, float scale,
             temp[r * 8 + (col ^ (r & 7))];
       }
     }
-    // Order the generic shared accesses before releasing A back to TMA.
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
 }
 
@@ -157,40 +160,39 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
   // Routing can shrink the live tile count on each graph replay. This
   // block-uniform exit must precede barrier setup and TMEM allocation.
   if (first >= tiles) return;
-  const int padded_tiles = ((tiles + grid - 1) / grid) * grid;
 
   extern __shared__ __align__(1024) unsigned char buf[];
-  auto& s = *reinterpret_cast<Shared*>(buf);
+  auto& s = *reinterpret_cast<Shared<Long>*>(buf);
   const int tid = threadIdx.x, warp = tid / 32;
   if (tid == 0) {
-#pragma unroll
-    for (int i = 0; i < stages; ++i) {
-      init(s.loaded + i, 1);
-      init(s.done + i, 1);
-      init(s.free + i, 8);
-    }
+    init(&s.loaded, 1);
+    init(&s.done, 1);
+    init(&s.free, 8);
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   }
   if (warp == 0) {
-    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 512;"
+    // 192 live columns round up to 256; leave the other 256 for a second CTA.
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 256;"
                  :: "r"(sm(&s.base)) : "memory");
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;");
   }
   __syncthreads();
 
-  int stage = 0, phase = 0;
-  for (int tile = first; tile < padded_tiles; tile += grid) {
-    // A padded slot neither waits on nor advances the pipeline.
-    if (tile >= tiles) break;
+  int phase = 0;
+  const unsigned acc = s.base;
+  Stage& t = s.data;
+  for (int tile = first; tile < tiles; tile += grid, phase ^= 1) {
     const int g = tile / 16, c = tile % 16;
-    Stage& t = s.data[stage];
     if (warp == 8) {
       if (tid == 256) {
         const int w = groups[g] * 16 + c;
         const int stripes = Long ? 8 : (limits[g] - 128 * g + 15) / 16;
-        // With 0 <= first < grid, the reuse test is exactly round >= stages.
-        if (tile >= grid * stages) wait(s.free + stage, phase ^ 1);
-        const unsigned bar = sm(s.loaded + stage);
+        // MMA completion releases the operand slot, not the accumulator.
+        if (tile != first) {
+          wait(&s.done, phase ^ 1);
+          asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        }
+        const unsigned bar = sm(&s.loaded);
         // Both scale blocks and the full weight tile are always consumed.
         // Unmapped rows after the last stripe have no output or reduction
         // dependency. Each live row reads both 128-byte halves of K.
@@ -210,9 +212,11 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
       }
     } else if (warp == 9) {
       if (tid == 288) {
-        wait(s.loaded + stage, phase);
-        asm volatile("tcgen05.fence::after_thread_sync;");
-        issue(t, stage * 128, sm(s.done + stage));
+        wait(&s.loaded, phase);
+        // All eight store warps must retire their previous TMEM loads.
+        if (tile != first) wait(&s.free, phase ^ 1);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+        issue(t, acc, sm(&s.done));
       }
     } else {
       // Both store warpgroups cover the same rows but disjoint column halves.
@@ -227,29 +231,25 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
         scale = __fmul_rn(__fmul_rn(alpha[e], weight), down[e]);
       }
       const int count = limits[g] - 128 * g;
-      wait(s.done + stage, phase);
-      asm volatile("tcgen05.fence::after_thread_sync;");
+      wait(&s.done, phase);
+      asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
       if (row_warp * 32 < count) {
         __half* dst = Long ? out + c * 128
                            : (row >= 0 ? out + row * 2048 + c * 128 : nullptr);
-        store<Long>(stage * 128 + (row_warp << 21), dst, scale, row, column_half,
-                    reinterpret_cast<uint4*>(t.a) + 256 * warp);
+        store<Long>(acc + (row_warp << 21), dst, scale, row, column_half,
+                    s.scratch + (Long ? 256 * warp : 0));
       }
       asm volatile("tcgen05.fence::before_thread_sync;");
       __syncwarp();
       if (tid % 32 == 0) {
         asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];"
-                     :: "r"(sm(s.free + stage)) : "memory");
+                     :: "r"(sm(&s.free)) : "memory");
       }
-    }
-    if (++stage == stages) {
-      stage = 0;
-      phase ^= 1;
     }
   }
   __syncthreads();
   if (warp == 0) {
-    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;" :: "r"(s.base));
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" :: "r"(acc));
   }
 }
 
@@ -257,7 +257,8 @@ inline int project_grid(int padded, int sms) {
   // Only the row capacity is host-visible; nt remains device-side so the
   // captured launch can be reused with different routing results.
   const int tile_capacity = (padded / 128 + (padded % 128 != 0)) * 16;
-  return sms < tile_capacity ? sms : tile_capacity;
+  const int resident_ctas = 2 * sms;
+  return resident_ctas < tile_capacity ? resident_ctas : tile_capacity;
 }
 
 inline CUresult map(CUtensorMap* desc, const void* ptr, int rows, unsigned height) {
@@ -277,7 +278,7 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
   CUtensorMap ma, mb;
   if (short_fc2::map(&ma, a, padded, 16) != CUDA_SUCCESS ||
       short_fc2::map(&mb, b, 256 * 2048, 128) != CUDA_SUCCESS) return -1;
-  constexpr int bytes = sizeof(short_fc2::Shared);
+  constexpr int bytes = sizeof(short_fc2::Shared<false>);
   if (cudaFuncSetAttribute(short_fc2::project<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
   short_fc2::project<false><<<short_fc2::project_grid(padded, sms), 320, bytes, stream>>>(
@@ -307,7 +308,7 @@ extern "C" int apxinf_moe_long_fc2_sm110a(
   CUtensorMap ma, mb;
   if (short_fc2::map(&ma, a, padded, 128) != CUDA_SUCCESS ||
       short_fc2::map(&mb, b, 256 * 2048, 128) != CUDA_SUCCESS) return -1;
-  constexpr int bytes = sizeof(short_fc2::Shared);
+  constexpr int bytes = sizeof(short_fc2::Shared<true>);
   if (cudaFuncSetAttribute(short_fc2::project<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
   short_fc2::zero_invalid<<<(routes + 255) / 256, 256, 0, stream>>>(
