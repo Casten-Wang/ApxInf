@@ -7,11 +7,8 @@
 //! attention/cache semantic would invalidate both accuracy and MTP rollback.
 
 use apxinf_core::{DType, Device, Error, Result, Shape, Tensor};
-use apxinf_cuda_new::{
-    ops, transfers, CudaBuffer, CudaContext, CudaEvent, ExecutionSession, PreparedPhase,
-};
+use apxinf_cuda_new::{ops, transfers, CudaBuffer, CudaContext, ExecutionSession, PreparedPhase};
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -27,60 +24,30 @@ use super::forward::{project_lm_head, BaseMoeScratch, GdnScratch, GdnState, GdnS
 use super::runtime_weights::KvCacheScales;
 
 const DECODE_PHASE_WORKSPACE: usize = 4 * 1024 * 1024;
-const GDN_PARALLEL_EVENT_SLOTS: usize = 4;
-
-/// Shared auxiliary stream and reusable event pair for sequential GDN layers.
-/// Projection phases own their prepared executions separately because every
-/// layer has different weight bindings.
-struct GdnParallelStreams {
-    auxiliary: CudaContext,
-}
-struct GdnProjectionEvents {
-    normalized_ready: CudaEvent,
-    projections_ready: CudaEvent,
-}
 
 struct GdnProjectionPhase {
-    // Sessions must drop before `streams`: their native executions were
-    // prepared by the runtimes owned by the primary/auxiliary contexts.
-    primary_session: ExecutionSession,
-    auxiliary_session: ExecutionSession,
-    streams: Rc<GdnParallelStreams>,
-    events: Vec<GdnProjectionEvents>,
-    next_event: Cell<usize>,
+    qkv_session: ExecutionSession,
+    zab_session: ExecutionSession,
 }
 
 impl GdnProjectionPhase {
     fn prepare(
         ctx: &CudaContext,
-        streams: Rc<GdnParallelStreams>,
         weights: &super::device_weights::DeviceGdnWeights,
         state: &GdnState,
         scratch: &mut GdnScratch,
         input: &Tensor,
     ) -> Result<Self> {
         scratch.validate_parallel_decode_inputs(ctx, weights, state, input)?;
-        let primary_session =
+        let qkv_session =
             ExecutionSession::with_capacity(DECODE_PHASE_WORKSPACE, ctx.device_id())?;
-        primary_session.prepare(|| scratch.project_decode_qkv(ctx, weights, input))?;
-        let auxiliary_session =
+        qkv_session.prepare(|| scratch.project_decode_qkv(ctx, weights, input))?;
+        let zab_session =
             ExecutionSession::with_capacity(DECODE_PHASE_WORKSPACE, ctx.device_id())?;
-        auxiliary_session
-            .prepare(|| scratch.project_decode_zab(&streams.auxiliary, weights, input))?;
-        let events = (0..GDN_PARALLEL_EVENT_SLOTS)
-            .map(|_| {
-                Ok(GdnProjectionEvents {
-                    normalized_ready: CudaEvent::new(ctx.device_id()).map_err(Error::Cuda)?,
-                    projections_ready: CudaEvent::new(ctx.device_id()).map_err(Error::Cuda)?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        zab_session.prepare(|| scratch.project_decode_zab(ctx, weights, input))?;
         Ok(Self {
-            primary_session,
-            auxiliary_session,
-            streams,
-            events,
-            next_event: Cell::new(0),
+            qkv_session,
+            zab_session,
         })
     }
 
@@ -93,33 +60,12 @@ impl GdnProjectionPhase {
         input: &Tensor,
     ) -> Result<()> {
         scratch.validate_parallel_decode_inputs(ctx, weights, state, input)?;
-        let event_index = self.next_event.get();
-        self.next_event
-            .set((event_index + 1) % GDN_PARALLEL_EVENT_SLOTS);
-        let events = &self.events[event_index];
-
-        ctx.stream()
-            .record(&events.normalized_ready)
-            .map_err(Error::Cuda)?;
-        self.streams
-            .auxiliary
-            .stream()
-            .wait_for(&events.normalized_ready)
-            .map_err(Error::Cuda)?;
-
-        self.primary_session
+        // The decode stream orders normalization, both projections, and their
+        // consumers without a cross-stream fork competing for SMs.
+        self.qkv_session
             .run(|| scratch.project_decode_qkv(ctx, weights, input))?;
-        self.auxiliary_session
-            .run(|| scratch.project_decode_zab(&self.streams.auxiliary, weights, input))?;
-
-        self.streams
-            .auxiliary
-            .stream()
-            .record(&events.projections_ready)
-            .map_err(Error::Cuda)?;
-        ctx.stream()
-            .wait_for(&events.projections_ready)
-            .map_err(Error::Cuda)
+        self.zab_session
+            .run(|| scratch.project_decode_zab(ctx, weights, input))
     }
 }
 
@@ -129,8 +75,8 @@ struct DecodeSpan {
     _bindings: Rc<DecodeProjections>,
 }
 
-/// One layer's prepared/captured body plus the optional exact multi-stream
-/// projection front-end used by `APXINF_QWEN35_GRAPH_GDN=parallel`.
+/// One layer's prepared/captured body plus the optional split projection
+/// front-end selected by the legacy `APXINF_QWEN35_GRAPH_GDN=parallel` mode.
 pub(super) struct Qwen35DecodePhase {
     // Drop the combined graph before the sessions whose buffers it uses.
     span: Option<DecodeSpan>,
@@ -1168,14 +1114,6 @@ impl Qwen35Decoder {
         let graph_gdn_full = matches!(graph_gdn_mode.as_ref(), "full" | "prepared");
         let graph_gdn_moe = graph_gdn_mode == "moe";
         let parallel_gdn = graph_gdn_mode == "parallel";
-        let parallel_streams = parallel_gdn
-            .then(|| -> Result<_> {
-                Ok(Rc::new(GdnParallelStreams {
-                    auxiliary: CudaContext::new_with_autotune(ctx.device_id(), false)
-                        .map_err(Error::Cuda)?,
-                }))
-            })
-            .transpose()?;
         let mut phases = Vec::with_capacity(self.architecture.layers.len());
         let mut gdn_index = 0usize;
         for (layer, resident) in self.architecture.layers.iter().zip(&weights.layers) {
@@ -1184,12 +1122,10 @@ impl Qwen35Decoder {
                 (MixerKind::Gdn(_), DeviceMixerWeights::Gdn(gdn)) => {
                     let state = &gdn_states[gdn_index];
                     gdn_index += 1;
-                    let projections = parallel_streams
-                        .as_ref()
-                        .map(|streams| {
+                    let projections = parallel_gdn
+                        .then(|| {
                             GdnProjectionPhase::prepare(
                                 ctx,
-                                Rc::clone(streams),
                                 gdn,
                                 state,
                                 &mut scratch.gdn,
