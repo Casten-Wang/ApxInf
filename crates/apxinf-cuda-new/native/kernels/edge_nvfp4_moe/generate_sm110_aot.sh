@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Generate the two TensorRT-Edge-LLM CuTeDSL modules used by ApxInf's
-# Qwen3.5-35B-A3B routed MoE provider. Run this script on thor-u.
+# Generate the TensorRT-Edge-LLM CuTeDSL modules used by ApxInf's
+# Qwen3.5-35B-A3B routed MoE provider. Run this script on Thor.
+# Pass --prefill-fc1-only to generate just the separately packaged SM110 FC1.
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 #
 # Keep the process deliberately low-impact: CuTeDSL and all compiler children
 # inherit one-core affinity and low scheduler/I/O priority.
@@ -13,14 +15,9 @@ output_root=${AOT_OUTPUT_DIR:-/opt/data/dev/cutedsl-artifacts-qwen35-sm110}
 kernel_root="$edge_root/kernelSrcs"
 module_root="$kernel_root/nvfp4_moe_cutedsl"
 python_bin="$venv_root/bin/python"
-runtime_archive=$(find "$venv_root/lib" \
-  -path '*/nvidia_cutlass_dsl/cu12/lib/libcuda_dialect_runtime_static.a' \
-  -print -quit)
 
 test -x "$python_bin"
 test -f "$module_root/export_fc1_kernel.py"
-test -f "$module_root/export_fc2_kernel.py"
-test -f "$runtime_archive"
 
 export CUTE_DSL_ARCH=sm_110a
 export CUDA_MODULE_LOADING=LAZY
@@ -32,8 +29,6 @@ export CMAKE_BUILD_PARALLEL_LEVEL=1
 export MAX_JOBS=1
 export NVCC_THREADS=1
 export PYTHONPATH="$kernel_root${PYTHONPATH:+:$PYTHONPATH}"
-
-mkdir -p "$output_root/fc1" "$output_root/fc2" "$output_root/lib"
 
 run_export() {
   label=$1
@@ -49,6 +44,25 @@ run_export() {
   echo "[$(date -Is)] done $label" | tee -a "$log"
   sync "$log"
 }
+
+if [[ ${1:-} == --prefill-fc1-only && $# == 1 ]]; then
+  mkdir -p "$output_root/aarch64-sm110-prefill-fc1"
+  run_export aarch64-sm110-prefill-fc1 \
+    "$script_dir/codegen/export_prefill_fc1_occ2.py" "$kernel_root" \
+    "$output_root/aarch64-sm110-prefill-fc1"
+  exit 0
+fi
+if (( $# != 0 )); then
+  echo "usage: $0 [--prefill-fc1-only]" >&2
+  exit 2
+fi
+
+runtime_archive=$(find "$venv_root/lib" \
+  -path '*/nvidia_cutlass_dsl/cu12/lib/libcuda_dialect_runtime_static.a' \
+  -print -quit)
+test -f "$module_root/export_fc2_kernel.py"
+test -f "$runtime_archive"
+mkdir -p "$output_root/fc1" "$output_root/fc2" "$output_root/lib"
 
 run_export fc1 \
   nvfp4_moe_cutedsl/export_fc1_kernel.py \

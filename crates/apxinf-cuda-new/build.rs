@@ -470,6 +470,52 @@ fn main() {
         println!("cargo:rustc-cfg=apxinf_edge_nvfp4_moe");
         println!("cargo:rustc-cfg=apxinf_qwen35_suffix_fmha");
     }
+    // Use a packaged export or build it from source on a CuTeDSL producer host.
+    let prefill_fc1_aot = (edge_nvfp4_moe && native_sm110).then(|| {
+        let provider = native.join("kernels/edge_nvfp4_moe");
+        let packaged = provider.join("aot/aarch64-sm110-prefill-fc1");
+        println!("cargo:rerun-if-changed={}", provider.join("aot").display());
+        println!("cargo:rerun-if-env-changed=EDGE_LLM_ROOT");
+        println!("cargo:rerun-if-env-changed=CUTE_DSL_VENV");
+        if packaged.is_dir() {
+            return Some(packaged);
+        }
+        let source = env::var_os("EDGE_LLM_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from("/opt/data/dev/TensorRT-Edge-LLM-main")
+        });
+        let venv = env::var_os("CUTE_DSL_VENV").map(PathBuf::from).unwrap_or_else(|| {
+            PathBuf::from("/opt/data/dev/cutedsl-4.7-cu12")
+        });
+        let modules = source.join("kernelSrcs/nvfp4_moe_cutedsl");
+        if !modules.join("export_fc1_kernel.py").is_file() || !venv.join("bin/python").is_file() {
+            println!("cargo:warning=SM110 prefill FC1 occupancy export unavailable; using compatibility FC1");
+            return None;
+        }
+        let producer = provider.join("generate_sm110_aot.sh");
+        let exporter = provider.join("codegen/export_prefill_fc1_occ2.py");
+        for dependency in [&producer, &exporter, &modules] {
+            println!("cargo:rerun-if-changed={}", dependency.display());
+        }
+        let status = Command::new("bash")
+            .arg(producer)
+            .arg("--prefill-fc1-only")
+            .env("EDGE_LLM_ROOT", source)
+            .env("CUTE_DSL_VENV", venv)
+            .env("AOT_OUTPUT_DIR", &out)
+            .status()
+            .expect("start SM110 prefill FC1 export");
+        assert!(status.success(), "SM110 prefill FC1 export failed: {status}");
+        Some(out.join("aarch64-sm110-prefill-fc1"))
+    }).flatten();
+    if let Some(dir) = &prefill_fc1_aot {
+        for name in [
+            "nvfp4_moe_sm110_fc1_swiglu_n128_occ2.h",
+            "libapxinf_edge_nvfp4_moe_prefill_fc1.a",
+        ] {
+            let artifact = dir.join(name);
+            assert!(artifact.is_file(), "missing prefill FC1 AOT artifact: {}", artifact.display());
+        }
+    }
     let edge_bf16_root = native.join("kernels/edge_bf16_moe");
     let edge_bf16_header = edge_bf16_root
         .join("generated")
@@ -1178,6 +1224,12 @@ fn main() {
         if edge_nvfp4_moe && native_sm110 {
             command.arg("-DAPXINF_NATIVE_FP4_PACKING=1");
         }
+        if let Some(dir) = prefill_fc1_aot.as_ref().filter(|_| {
+            source.ends_with("kernels/edge_nvfp4_moe/runner_f16.cu")
+        }) {
+            command.arg("-DAPXINF_MOE_PREFILL_FC1_OCC2=1");
+            command.arg(format!("-I{}", dir.display()));
+        }
         if edge_nvfp4_moe
             && matches!(
                 stem.as_str(),
@@ -1385,6 +1437,10 @@ fn main() {
     println!("cargo:rustc-link-lib=static=apxinf_gemm_native");
     if cudnn_include.is_some() {
         println!("cargo:rustc-link-lib=cudnn");
+    }
+    if let Some(dir) = prefill_fc1_aot {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=apxinf_edge_nvfp4_moe_prefill_fc1");
     }
     if edge_nvfp4_moe {
         let edge_aot = native.join("kernels/edge_nvfp4_moe/aot/aarch64-sm110-cuda12");

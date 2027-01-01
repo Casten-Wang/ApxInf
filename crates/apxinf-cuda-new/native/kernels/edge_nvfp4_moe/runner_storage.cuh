@@ -67,6 +67,9 @@ using apxinf::framework::Failure;
     }                                                                          \
   } while (0)
 #include "generated/nvfp4_moe_sm110_fc1_swiglu_n128.h"
+#if APXINF_MOE_FP16 && defined(APXINF_MOE_PREFILL_FC1_OCC2)
+#include "nvfp4_moe_sm110_fc1_swiglu_n128_occ2.h"
+#endif
 #if APXINF_MOE_FP16
 #include "generated/apxinf_f16_sm101_fc2.h"
 #else
@@ -673,6 +676,28 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   auto* fc1_fp4 = at<void>(bindings.workspace, layout.fc1_fp4);
   auto* fc1_sf = at<void>(bindings.workspace, layout.fc1_sf);
   const int routes = static_cast<int>(spec.tokens * spec.top_k);
+#if APXINF_MOE_FP16 && defined(APXINF_MOE_PREFILL_FC1_OCC2)
+  // Compact gather is only enabled for long FP16 prefill. For valid routes,
+  // ceil(routes/128) lower-bounds the grouped row tiles even under skew.
+  // The actual live tile count stays device-side for graph replay.
+  constexpr size_t kOcc2Smem = 113 * 1024;
+  constexpr int kOcc2N = 128;
+  const int64_t min_fc1_tiles = ((static_cast<int64_t>(routes) + kRowTile - 1) / kRowTile) *
+                                (2 * static_cast<int64_t>(spec.intermediate) / kOcc2N);
+  const bool fc1_occ2 = gather && spec.tokens > 1 && sm == 110 &&
+                        properties.multiProcessorCount == 20 &&
+                        min_fc1_tiles >= 2 * properties.multiProcessorCount &&
+                        properties.sharedMemPerBlockOptin >= kOcc2Smem &&
+                        properties.sharedMemPerMultiprocessor >=
+                            2 * (kOcc2Smem + properties.reservedSharedMemPerBlock);
+  static std::once_flag occ2_once;
+  static nvfp4_moe_sm110_fc1_swiglu_n128_occ2_Kernel_Module_t occ2_module{};
+  if (fc1_occ2) {
+    std::call_once(occ2_once, [] {
+      nvfp4_moe_sm110_fc1_swiglu_n128_occ2_Kernel_Module_Load(&occ2_module);
+    });
+  }
+#endif
   const auto stream = reinterpret_cast<cudaStream_t>(bindings.stream);
   void* fc2_output = expanded ? bindings.output : at<void>(bindings.workspace, layout.expanded_bf16);
   const size_t live_elements = checked_size_mul(spec.tokens, spec.hidden);
@@ -805,7 +830,7 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
   // epilogue. The CuTeDSL kernels gate their global loads behind
   // griddepcontrol.wait, so arithmetic is unchanged.
   const int32_t pdl = 1;
-  // The persistent grouped-GEMM grid stays at the SM count: the kernel is
+  // The compatibility grouped-GEMM grid stays at the SM count: the kernel is
   // smem-limited to one block per SM, every work tile is the same
   // 128x128xK shape, and group-major tile order already makes the 20
   // concurrently fetched tiles share one expert's weights in L2. Shrinking the
@@ -845,16 +870,29 @@ void launch(apxinf_runtime_t runtime, const apxinf_moe_edge_nvfp4_spec_t& spec,
                 aligned(permutation) && aligned(fc1_fp4) && aligned(fc1_sf) &&
                 aligned(bindings.fc2_weight) && aligned(bindings.fc2_scales) && aligned(fc2_output);
 #endif
-  int result = cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper(
-      &fc1_module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
-      const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
-      static_cast<int64_t>(expanded_elements),
-      (direct_store || private_scatter || short_store || decode_reduce) ? 0 : 1,
-      const_cast<float*>(bindings.fc1_alpha),
-      const_cast<float*>(bindings.input_global_scale),
-      const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
-      gather ? gather : permutation, num_tiles, routes, m, n1, spec.hidden, spec.experts,
-      active_clusters, pdl, stream);
+  const auto launch_fc1 = [&](auto wrapper, auto* module, int clusters) {
+    return wrapper(
+        module, input_fp4, const_cast<void*>(bindings.fc1_weight), input_sf,
+        const_cast<void*>(bindings.fc1_scales), fc1_fp4, fc1_sf, fc2_output,
+        static_cast<int64_t>(expanded_elements),
+        (direct_store || private_scatter || short_store || decode_reduce) ? 0 : 1,
+        const_cast<float*>(bindings.fc1_alpha),
+        const_cast<float*>(bindings.input_global_scale),
+        const_cast<float*>(bindings.down_input_scale), tile_group, tile_limit,
+        gather ? gather : permutation, num_tiles, routes, m, n1, spec.hidden, spec.experts,
+        clusters, pdl, stream);
+  };
+  int result;
+#if APXINF_MOE_FP16 && defined(APXINF_MOE_PREFILL_FC1_OCC2)
+  if (fc1_occ2) {
+    result = launch_fc1(cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_occ2_wrapper,
+                        &occ2_module, 2 * properties.multiProcessorCount);
+  } else
+#endif
+  {
+    result = launch_fc1(cute_dsl_nvfp4_moe_sm110_fc1_swiglu_n128_wrapper,
+                        &fc1_module, active_clusters);
+  }
   if (result != 0) {
     throw Failure(APXINF_STATUS_PROVIDER_ERROR,
                   "Edge NVFP4 MoE FC1 returned " + std::to_string(result));

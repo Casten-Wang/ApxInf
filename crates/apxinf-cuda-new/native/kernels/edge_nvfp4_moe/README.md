@@ -79,6 +79,24 @@ Thor-3 / CUDA 13.2, including CUDA Graph. Its bytes and SHA-256 are unchanged.
 All unrelated targets compile a stable unsupported stub. See
 [CUDA 13 validation](../../../../../doc/qwen35-thoru/CUDA13_ACCEPTANCE.md).
 
+## Experimental two-resident-CTA FP16 prefill FC1
+
+The SM110 build looks for a separate FC1 archive under
+`aot/aarch64-sm110-prefill-fc1/`. On a producer host with the upstream
+`EDGE_LLM_ROOT` checkout and `CUTE_DSL_VENV` installed, it can instead generate
+that archive in Cargo's output directory. To reproduce the export manually,
+run `generate_sm110_aot.sh --prefill-fc1-only` and package the header and
+archive from `$AOT_OUTPUT_DIR/aarch64-sm110-prefill-fc1/`. Builds without
+either input use the pinned compatibility kernel.
+
+The candidate uses the existing 128-row route metadata and 128-column SwiGLU
+weight groups. It targets K=128 with four or five stages: four K=256 stages
+would consume 144 KiB in NVFP4 operands and scales alone. The producer rejects
+an export over 113 KiB of dynamic storage or with register or local-memory
+usage that would rule out two resident 384-thread blocks. Only eligible compact
+gather FP16 prefills request 40 CTAs; M=1 keeps the compatibility path. These
+are design constraints, not a measured occupancy or performance result.
+
 ## Thor validation
 
 Validated on thor-u with the real `Qwen3.5-35B-A3B-NVFP4` checkpoint. Native
