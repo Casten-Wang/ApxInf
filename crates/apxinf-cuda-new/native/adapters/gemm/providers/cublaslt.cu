@@ -113,7 +113,10 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
   resources->native_f16_bias = native_f16_bias;
   const int64_t projection_columns = split_geglu ? spec.n / 2 : spec.n;
   const int64_t projection_stride = spec.n;
-  const bool custom_option = !split_geglu && state.configuration >= 8 && state.configuration < 80;
+  const bool nvjet_one_cta =
+      !split_geglu && state.configuration >= 83 && state.configuration < 99;
+  const bool custom_option = !split_geglu &&
+      ((state.configuration >= 8 && state.configuration < 80) || nvjet_one_cta);
   const bool split_k_sweep = !split_geglu && state.configuration >= 80 && state.configuration < 83;
   const bool explicit_tile = !split_geglu && state.configuration >= 72;
 #if CUDART_VERSION < 13000
@@ -130,7 +133,7 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
         spec.b_dtype != APXINF_DTYPE_BF16 ||
         spec.output_dtype != APXINF_DTYPE_BF16 ||
         spec.accumulation_dtype != APXINF_DTYPE_F32 ||
-        spec.quantization != APXINF_GEMM_QUANT_NONE)) || state.configuration >= 83) {
+        spec.quantization != APXINF_GEMM_QUANT_NONE)) || state.configuration >= 99) {
     throw Failure(APXINF_STATUS_UNSUPPORTED,
                   "cuBLASLt configuration outside its contract");
   }
@@ -266,9 +269,13 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
     check_cublas(cublasLtMatmulAlgoInit(
         resources->handle, compute_type, scale_type, input_type, input_type,
         projection_type, output_type, 66, &resources->algorithm));
-    const uint32_t tile = CUBLASLT_MATMUL_TILE_128x224;
+    const uint32_t tile = nvjet_one_cta
+        ? (state.configuration < 91 ? CUBLASLT_MATMUL_TILE_128x128
+                                    : CUBLASLT_MATMUL_TILE_128x224)
+        : CUBLASLT_MATMUL_TILE_128x224;
     const uint32_t stages = CUBLASLT_MATMUL_STAGES_64xAUTO;
-    const uint16_t cluster = CUBLASLT_CLUSTER_SHAPE_2x1x1;
+    const uint16_t cluster = nvjet_one_cta ? CUBLASLT_CLUSTER_SHAPE_1x1x1
+                                           : CUBLASLT_CLUSTER_SHAPE_2x1x1;
     const uint32_t split_k = split_k_sweep ? (2u << (state.configuration - 80)) : 1;
     const uint32_t reduction = 0, swizzle = 0;
     const uint16_t inner_shape = 0;
@@ -344,8 +351,10 @@ void prepare_cublaslt_impl(Execution& state, bool native_fp8,
   }
 
   if (custom_option) {
-    const uint32_t option = explicit_tile ? state.configuration - 72
-                                          : (state.configuration - 8) % 8;
+    const uint32_t option = nvjet_one_cta
+        ? static_cast<uint32_t>((state.configuration - 83) % 8)
+        : explicit_tile ? state.configuration - 72
+                        : (state.configuration - 8) % 8;
     uint32_t maximum = 0;
     size_t written = 0;
     check_cublas(cublasLtMatmulAlgoCapGetAttribute(

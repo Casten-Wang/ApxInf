@@ -305,8 +305,33 @@ bool supports_extended_tiles(const Spec& spec) {
          spec.m == 1764;
 }
 
+// Recorded prefill shared-expert nvjet shape family:
+// nvjet_sm110_qqhsh_192x256_128x4_2x1_2cta_v_bz_NNT (80 calls, 186.04 ms,
+// 208.2 KiB smem, 255 registers, one block per SM = 16.7% occupancy).  Every
+// heuristic rank in 0..7 lands on the same wide 2-CTA tile, so the only lever
+// left on this axis is an explicit one-CTA, smaller-smem tile for exactly this
+// family.  The predicate is deliberately narrow (plain BF16/F16 GEMM with a
+// wide shared-expert projection) so no other family pays extra autotune cost.
+bool supports_nvjet_prefill_tiles(const Spec& spec) {
+  return spec.semantic == APXINF_GEMM_SEMANTIC_GEMM &&
+         (spec.a_dtype == APXINF_DTYPE_BF16 || spec.a_dtype == APXINF_DTYPE_F16) &&
+         spec.b_dtype == spec.a_dtype &&
+         spec.output_dtype == spec.a_dtype &&
+         spec.accumulation_dtype == APXINF_DTYPE_F32 &&
+         spec.quantization == APXINF_GEMM_QUANT_NONE &&
+         spec.m >= 512 && spec.n >= 16384 && spec.k >= 512 &&
+         spec.n % 256 == 0 && spec.k % 64 == 0;
+}
+
 void cublaslt_plain_configurations(const Spec& spec, std::vector<int>& configs) {
   cublaslt_configurations(spec, configs);
+  if (supports_nvjet_prefill_tiles(spec)) {
+    // 83..90: 128x128 one-CTA tile, options 0..7.
+    // 91..98: 128x224 one-CTA tile, options 0..7.
+    for (int configuration = 83; configuration < 99; ++configuration) {
+      configs.push_back(configuration);
+    }
+  }
   if (supports_extended_tiles(spec)) {
     // 0..7 retain their original heuristic-rank meaning. New configurations
     // encode 8 + 8 * heuristic_rank + custom_option (options 0..7).
