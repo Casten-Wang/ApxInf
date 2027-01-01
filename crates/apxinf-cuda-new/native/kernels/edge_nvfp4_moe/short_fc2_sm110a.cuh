@@ -154,8 +154,21 @@ __global__ void project(const __grid_constant__ CUtensorMap a,
                         __half* out, const float* alpha, const float* down,
                         const int* groups, const int* limits, const int* perm,
                         const int* nt, const float* weights,
-                        const float* permuted_weights) {
+                        const float* permuted_weights,
+                        const int* ids = nullptr, int routes = 0) {
   const int first = blockIdx.x, grid = gridDim.x;
+  if constexpr (Long) {
+    // Parallel routing omits invalid IDs, so no MMA tile writes these rows.
+    // Cover every route before the live-tile check, including empty replays.
+    const unsigned stride = gridDim.x * blockDim.x;
+    for (unsigned row = blockIdx.x * blockDim.x + threadIdx.x;
+         row < static_cast<unsigned>(routes); row += stride) {
+      if (static_cast<unsigned>(ids[row]) >= 256u) {
+        auto* dst = reinterpret_cast<uint4*>(out) + size_t(row) * 256;
+        for (int c = 0; c < 256; ++c) dst[c] = make_uint4(0, 0, 0, 0);
+      }
+    }
+  }
   const int tiles = *nt * 16;
   // Routing can shrink the live tile count on each graph replay. This
   // block-uniform exit must precede barrier setup and TMEM allocation.
@@ -287,19 +300,6 @@ extern "C" int apxinf_moe_short_fc2_sm110a(
   return 0;
 }
 
-// Parallel routing omits invalid expert IDs. Their expanded rows must still
-// contribute +0 to the ordered reduction, including on graph replay.
-namespace short_fc2 {
-__global__ void zero_invalid(const int* ids, int routes, __half* out) {
-  const int r = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r < routes && static_cast<unsigned>(ids[r]) >= 256u) {
-    for (int c = 0; c < 256; ++c) {
-      reinterpret_cast<uint4*>(out)[size_t(r) * 256 + c] = make_uint4(0, 0, 0, 0);
-    }
-  }
-}
-}  // namespace short_fc2
-
 extern "C" int apxinf_moe_long_fc2_sm110a(
     const int* ids, int routes, const void* a, const void* b, const void* as, const void* bs,
     void* out, const float* alpha, const float* down, const int* groups, const int* limits,
@@ -311,10 +311,9 @@ extern "C" int apxinf_moe_long_fc2_sm110a(
   constexpr int bytes = sizeof(short_fc2::Shared<true>);
   if (cudaFuncSetAttribute(short_fc2::project<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                            bytes) != cudaSuccess) return -2;
-  short_fc2::zero_invalid<<<(routes + 255) / 256, 256, 0, stream>>>(
-      ids, routes, static_cast<__half*>(out));
   short_fc2::project<true><<<short_fc2::project_grid(padded, sms), 320, bytes, stream>>>(
       ma, mb, static_cast<const unsigned char*>(as), static_cast<const unsigned char*>(bs),
-      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, permuted_weights);
+      static_cast<__half*>(out), alpha, down, groups, limits, perm, nt, weights, permuted_weights,
+      ids, routes);
   return 0;
 }
