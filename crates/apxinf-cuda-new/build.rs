@@ -1249,8 +1249,7 @@ fn main() {
                 ]);
             }
             if file_name == Some("qwen35_suffix_fmha.cu") {
-                command.args(D256_COMMON).args([
-                    "-DAPXINF_EX2_APPROX=0",
+                command.args(D256_APPROX_EXP).args(D256_COMMON).args([
                     "-DAPXINF_EX2_EMU_RES=0",
                     "-DAPXINF_RESCALE_THRESHOLD=0.0f",
                     "-DAPXINF_KV_DESCENDING=1",

@@ -9,10 +9,9 @@
 // copy is made, so the caller passes no gather scratch and the call allocates
 // nothing: it is safe under CUDA graph capture.
 //
-// Launch shape: the stock two-Q-stage 1-CTA CUTLASS SM100 collective
-// (TileShape 256x128x128 over two 128-row Q stages, two softmax warpgroups
-// ping-ponging two O accumulators). tmem = 2*N + 2*D = 512 columns, smem
-// (2*M + 3*N)*D*2 = 160 KiB. build.rs compiles this file with
+// Launch shape: one 128-row Q stage per CTA, leaving more resources
+// available for concurrent CTAs than the two-Q-stage collective. The K/V
+// pipeline still uses two stages. build.rs compiles this file with
 // `-DAPXINF_EX2_APPROX=1 -DAPXINF_EX2_FTZ=1` (asm `ex2.approx.ftz`), which
 // drops ptxas's subnormal guard around MUFU.EX2; it is exact in the normal
 // range and is what keeps the softmax warps off the issue limit.
@@ -69,9 +68,9 @@ namespace apxinf_attention_d128_causal_sm110 {
 using namespace cute;
 
 using Element = cutlass::bfloat16_t;
-using TileShape = Shape<_256, _128, _128>;
+using TileShape = Shape<_128, _128, _128>;
 using ClusterShape = Shape<_1, _1, _1>;
-using ThreadShape = Shape<_2, _1, _1>;  // two Q stages
+using ThreadShape = Shape<_1, _1, _1>;  // one Q stage
 
 // The EX2 flags configure the vendored mainloop without taking part in name
 // mangling. A mask type local to this namespace keeps every instantiation here
@@ -94,11 +93,11 @@ using Mainloop =
 using Epilogue =
     cutlass::fmha::collective::Sm100FmhaFwdEpilogueTmaWarpspecialized<
         Element, float, typename Mainloop::CtaShapePV, StrideO, StrideLSE,
-        cute::false_type, /*NumAccStages=*/2>;
+        cute::false_type, /*NumAccStages=*/1>;
 using Kernel = cutlass::fmha::kernel::Sm100FmhaFwdKernelTmaWarpspecialized<
     ProblemShape, Mainloop, Epilogue,
     cutlass::fmha::kernel::ReverseIndividualTileScheduler,
-    cutlass::fmha::kernel::Sm100FmhaCtxKernelWarpspecializedSchedule>;
+    cutlass::fmha::kernel::Sm100FmhaCtxKernelWarpspecialized1QSchedule>;
 using Op = cutlass::fmha::device::FMHA<Kernel>;
 
 constexpr int kHeadDim = 128;
