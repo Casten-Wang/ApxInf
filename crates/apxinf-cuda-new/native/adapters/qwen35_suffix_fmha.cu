@@ -161,7 +161,10 @@ extern "C" apxinf_status_t apxinf_qwen35_suffix_fmha_f16(
         runtime->compute_minor == 1 && runtime->multiprocessor_count == 14 &&
         ((spec->query_tokens == 4096 && spec->key_tokens == 20480) ||
          (spec->query_tokens == 16384 && spec->key_tokens == 16384));
-    if (sm110_qualified) {
+    if (sm110_qualified && deep_enabled) {
+      APXINF_D256_NS::run<cutlass::half_t,
+          APXINF_D256_NS::Fp16DeepSuffixMask>(*spec, *bindings);
+    } else if (sm110_qualified) {
       APXINF_D256_NS::run<cutlass::half_t,
           APXINF_D256_NS::Fp16LeanSuffixMask>(*spec, *bindings);
     } else if (deep_enabled && thor_u_qualified) {
