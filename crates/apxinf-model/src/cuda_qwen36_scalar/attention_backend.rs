@@ -305,23 +305,14 @@ impl DecodeProjections {
         normalized: &Tensor,
     ) -> Result<()> {
         quantize_static_fp8(ctx, normalized, &self.input, weights.q_proj.input_scale)?;
-        // These M1 GEMVs only share the read-only activation. They use no
-        // provider workspace. Rejoin both branches before the eager KV append.
-        let project = |w: &DeviceStaticFp8Linear, out: &Tensor| {
-            ops::scaled_gemv(ctx, &w.weight, &self.input, out, w.alpha)
-        };
-        if !apxinf_cuda_new::capture_independent(
+        // One graph node produces all three outputs for the eager KV append.
+        ops::mlp::scaled_gemv_triple(
             ctx,
-            &mut (),
-            |_| project(&weights.q_proj, &self.qg),
-            |_| {
-                project(&weights.k_proj, &self.key)?;
-                project(&weights.v_proj, &self.value)
-            },
-        )? {
-            return Err(invalid("decode projection fork requires graph capture"));
-        }
-        Ok(())
+            [&weights.q_proj.weight, &weights.k_proj.weight, &weights.v_proj.weight],
+            &self.input,
+            [&self.qg, &self.key, &self.value],
+            [weights.q_proj.alpha, weights.k_proj.alpha, weights.v_proj.alpha],
+        )
     }
 
     pub(super) fn capture_output(

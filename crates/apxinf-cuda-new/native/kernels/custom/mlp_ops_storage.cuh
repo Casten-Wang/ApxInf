@@ -684,6 +684,49 @@ __global__ void fp8_gemv_kernel(const uint4* __restrict__ weight,
   if (lane == 0) output[row] = Precision::round(alpha * sum);
 }
 
+#if APXINF_STORAGE_FP16
+#ifndef APXINF_FP8_TRIPLE_DECODE_WARPS
+#define APXINF_FP8_TRIPLE_DECODE_WARPS 4
+#endif
+constexpr int kTripleDecodeWarps = APXINF_FP8_TRIPLE_DECODE_WARPS;
+constexpr int kTripleDecodeVectors = 2048 / sizeof(uint4);
+static_assert(kTripleDecodeWarps * 32 >= kTripleDecodeVectors &&
+              kTripleDecodeWarps * 32 <= 1024 &&
+              512 % kTripleDecodeWarps == 0);
+constexpr int kTripleDecodeQBlocks = 8192 / kTripleDecodeWarps;
+constexpr int kTripleDecodeKVBlocks = 512 / kTripleDecodeWarps;
+
+// Retain the scalar lane ownership and FMA order for a staged K=2048 row.
+__device__ __forceinline__ void fp8_gemv_staged_row(
+    const uint4* weight, const uint4* tile, Storage* output, float alpha) {
+  const int lane = threadIdx.x & 31;
+  float sum = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kTripleDecodeVectors / 32; ++i) {
+    const int index = lane + 32 * i;
+    // Each warp reads a contiguous 512-byte weight span. Preserve this
+    // mapping and reuse the activation across the CTA instead.
+    const uint4 w = weight[index];
+    const uint4 a = tile[index];
+    const auto* wp = reinterpret_cast<const __nv_fp8x2_storage_t*>(&w);
+    const auto* ap = reinterpret_cast<const __nv_fp8x2_storage_t*>(&a);
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) {
+      const __half2 wh =
+          __half2(__nv_cvt_fp8x2_to_halfraw2(wp[pair], __NV_E4M3));
+      const __half2 ah =
+          __half2(__nv_cvt_fp8x2_to_halfraw2(ap[pair], __NV_E4M3));
+      sum += __low2float(wh) * __low2float(ah);
+      sum += __high2float(wh) * __high2float(ah);
+    }
+  }
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    sum += __shfl_down_sync(0xFFFFFFFFu, sum, offset);
+  }
+  if (lane == 0) *output = Precision::round(alpha * sum);
+}
+#endif
+
 #if !APXINF_STORAGE_FP16
 template <int Rows>
 __global__ void fp8_gemv_rows_kernel(const uint4* __restrict__ weight,
@@ -977,6 +1020,26 @@ __global__ void fp8_gemv_pair_rows_kernel(const uint4* __restrict__ weight0,cons
  }
 }
 
+
+// Decode counterpart of the four-row triple grid. Each CTA computes one
+// projection, so all outputs are ready at the same graph dependency point.
+__global__ void fp8_gemv_triple_decode_kernel(
+    const uint4* wq, const uint4* wk, const uint4* wv, const uint4* activation,
+    Storage* q, Storage* k, Storage* v, float aq, float ak, float av) {
+  const int block = blockIdx.x;
+  constexpr int kVStart = kTripleDecodeQBlocks + kTripleDecodeKVBlocks;
+  const bool is_kv = block >= kTripleDecodeQBlocks;
+  const bool is_v = block >= kVStart;
+  const int base = is_v ? kVStart : is_kv ? kTripleDecodeQBlocks : 0;
+  const int row = (block - base) * kTripleDecodeWarps + (threadIdx.x >> 5);
+  const auto* weight = is_v ? wv : is_kv ? wk : wq;
+  auto* output = is_v ? v : is_kv ? k : q;
+  const float alpha = is_v ? av : is_kv ? ak : aq;
+  __shared__ uint4 tile[kTripleDecodeVectors];
+  if (threadIdx.x < kTripleDecodeVectors) tile[threadIdx.x] = activation[threadIdx.x];
+  __syncthreads();
+  fp8_gemv_staged_row(weight + row * kTripleDecodeVectors, tile, output + row, alpha);
+}
 
 // Fixed triple grid, M=4/K=2048 and N=8192/512/512; independent alphas.
 template<int M,int R>
@@ -1340,6 +1403,19 @@ int fp8_gemv_pair_rows(const void* weight0, const void* weight1,
       static_cast<const uint4*>(weight0), static_cast<const uint4*>(weight1),
       static_cast<const uint4*>(activation), static_cast<Storage*>(output0),
       static_cast<Storage*>(output1), alpha0, alpha1);
+  return cudaGetLastError() == cudaSuccess ? 0 : -3;
+}
+
+int fp8_gemv_triple_decode(const void* wq, const void* wk, const void* wv,
+                           const void* activation, void* q, void* k, void* v,
+                           float aq, float ak, float av, cudaStream_t stream) {
+  constexpr int blocks = kTripleDecodeQBlocks + 2 * kTripleDecodeKVBlocks;
+  constexpr int threads = 32 * kTripleDecodeWarps;
+  fp8_gemv_triple_decode_kernel<<<blocks, threads, 0, stream>>>(
+      static_cast<const uint4*>(wq), static_cast<const uint4*>(wk),
+      static_cast<const uint4*>(wv), static_cast<const uint4*>(activation),
+      static_cast<Storage*>(q), static_cast<Storage*>(k), static_cast<Storage*>(v),
+      aq, ak, av);
   return cudaGetLastError() == cudaSuccess ? 0 : -3;
 }
 

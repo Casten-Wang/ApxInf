@@ -129,6 +129,12 @@ apxinf_status_t apxinf_fp8_gemv_storage_f16(const void* weight, const void* acti
                                 void* output, int64_t n, int64_t k,
                                 float alpha, apxinf_cuda_stream_t stream);
 
+/* Fixed FP16 triple: M=1 or 4,K=2048,N=8192/512/512; shared FP8 activation. */
+apxinf_status_t apxinf_fp8_gemv_triple_m_f16(
+    const void* weight0, const void* weight1, const void* weight2,
+    const void* activation, void* output0, void* output1, void* output2,
+    int64_t rows, float alpha0, float alpha1, float alpha2, apxinf_cuda_stream_t stream);
+
 /* Fixed FP16 triple: M=4,K=2048,N=8192/512/512; shared FP8 activation. */
 apxinf_status_t apxinf_fp8_gemv_triple_rows_f16(
     const void* weight0, const void* weight1, const void* weight2,
